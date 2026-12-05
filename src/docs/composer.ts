@@ -1,0 +1,341 @@
+/**
+ * Master Architectural Document Set Composer (`src/docs/composer.ts`).
+ *
+ * Compiles any Pascal scene graph into a complete, cross-indexed NCS/AIA Sheet Set
+ * (`G0.01`, `A1.xx`, `A2.01-A2.02`, `A3.01`, `A4.01`, and auto-included `S1/M1/P1/E1` sheets)
+ * with accurate sheet totals (`SHEET k OF N`) and synchronized Cover Sheet index.
+ *
+ * Pure framework-free TypeScript (`./docs` purity gate).
+ */
+
+import { auditDocumentReadiness } from './audit'
+import { auditDocumentSetDrafting } from './drafting-lint'
+import { extractBuildingModel } from './extract'
+import { buildDocumentSchedules } from './schedules'
+import { buildCoverSheet } from './sheets/cover'
+import {
+  buildElectricalSheets,
+  buildMechanicalSheets,
+  buildPlumbingSheets,
+  buildStructuralSheets,
+} from './sheets/disciplines'
+import { buildElevationSheets } from './sheets/elevations'
+import { buildFloorplanSheet } from './sheets/floorplan'
+import { buildInteriorElevationSheets } from './sheets/interior-elevations'
+import { buildReflectedCeilingPlanSheet } from './sheets/rcp'
+import { buildRoofPlanSheet } from './sheets/roof-plan'
+import { buildSchedulesSheet } from './sheets/schedules-sheet'
+import { buildSectionSheets } from './sheets/sections'
+import { buildSitePlanSheet } from './sheets/site-plan'
+import {
+  DEFAULT_SHEET_VISIBILITY,
+  type CompiledDocumentSet,
+  type DocumentSetConfigOverrides,
+  type SceneNodeLike,
+  type SheetDiscipline,
+  type SheetDocument,
+} from './types'
+
+type MemoEntry = {
+  readonly keys: readonly string[]
+  readonly refs: readonly unknown[]
+  readonly result: CompiledDocumentSet
+}
+
+const COMPILE_MEMO = new WeakMap<Readonly<Record<string, SceneNodeLike>>, Map<string, MemoEntry>>()
+const MAX_OVERRIDES_PER_SCENE = 16
+
+function stableSerialize(val: unknown): string {
+  if (typeof val === 'number' && !Number.isFinite(val)) return String(val)
+  if (typeof val === 'symbol' || typeof val === 'function') return String(val)
+  if (val === null || typeof val !== 'object') return JSON.stringify(val)
+  if (Array.isArray(val)) return `[${val.map(stableSerialize).join(',')}]`
+  return `{${Object.entries(val as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => `${JSON.stringify(k)}:${stableSerialize(v)}`)
+    .join(',')}}`
+}
+
+function serializeConfigOverrides(overrides?: DocumentSetConfigOverrides): string {
+  if (!overrides) return '__default__'
+  const entries = Object.entries(overrides)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b))
+  if (entries.length === 0) return '__default__'
+  return stableSerialize(Object.fromEntries(entries))
+}
+
+export function compileDocumentSet(
+  nodes: Readonly<Record<string, SceneNodeLike>>,
+  configOverrides?: DocumentSetConfigOverrides,
+): CompiledDocumentSet {
+  const canMemo = nodes !== null && typeof nodes === 'object'
+  const cacheKey = serializeConfigOverrides(configOverrides)
+  let nodeKeys: string[] = []
+  if (canMemo) {
+    nodeKeys = Object.keys(nodes)
+    const bucket = COMPILE_MEMO.get(nodes)
+    const hit = bucket?.get(cacheKey)
+    if (
+      hit &&
+      hit.keys.length === nodeKeys.length &&
+      hit.keys.every((k, idx) => k === nodeKeys[idx] && hit.refs[idx] === nodes[k])
+    ) {
+      return hit.result
+    }
+  }
+
+  const model = extractBuildingModel(nodes, configOverrides)
+  const schedules = buildDocumentSchedules(model)
+  const audit = auditDocumentReadiness(model, schedules)
+  const flags = model.config.sheets
+
+  // Pass 1: Build all non-cover sheets first so exact sheetCount & scaleLabels populate G0.01
+  const draftNonCover: SheetDocument[] = []
+
+  // When a caller spreads `...DEFAULT_SHEET_VISIBILITY` purely to turn one flag off (e.g. `{ ...DEFAULT_SHEET_VISIBILITY, sitePlan: false }`),
+  // do not treat the remaining untouched `true` defaults as explicit force-overrides (`AF-P3-02`).
+  const sheetOv = configOverrides?.sheets
+  const defaultSheetKeyCount = Object.keys(DEFAULT_SHEET_VISIBILITY).length
+  const isSuppressingFullSpread =
+    sheetOv !== undefined &&
+    Object.keys(sheetOv).length >= defaultSheetKeyCount &&
+    Object.values(sheetOv).some((v) => v === false)
+
+  const explicitSitePlanOverride = !isSuppressingFullSpread && sheetOv?.sitePlan === true
+  const shouldEmitSitePlan =
+    flags.sitePlan !== false &&
+    ((model.site !== null && !model.site.synthetic && model.site.polygon.length >= 3) || explicitSitePlanOverride)
+  if (shouldEmitSitePlan) {
+    draftNonCover.push(
+      buildSitePlanSheet({
+        model,
+        sheetIndexPos: 2 + draftNonCover.length,
+        sheetCount: 99,
+      }),
+    )
+  }
+
+  if (flags.floorPlans) {
+    for (let i = 0; i < model.levels.length; i++) {
+      const lvl = model.levels[i]!
+      const sheetId = `A1.${String(i + 1).padStart(2, '0')}`
+      draftNonCover.push(
+        buildFloorplanSheet({
+          model,
+          level: lvl,
+          sheetId,
+          sheetIndexPos: 2 + draftNonCover.length,
+          sheetCount: 99,
+        }),
+      )
+    }
+  }
+
+  const explicitRcpOverride = !isSuppressingFullSpread && sheetOv?.reflectedCeilingPlans === true
+  const rcpBaseNum = Math.max(50, model.levels.length)
+  let lastRcpNum = rcpBaseNum
+  if (flags.reflectedCeilingPlans !== false) {
+    let rcpIdx = 1
+    for (const lvl of model.levels) {
+      if (lvl.ceilings.length === 0 && !(explicitRcpOverride && lvl.walls.length > 0)) continue
+      lastRcpNum = rcpBaseNum + rcpIdx
+      const sheetId = `A1.${String(lastRcpNum).padStart(2, '0')}`
+      draftNonCover.push(
+        buildReflectedCeilingPlanSheet({
+          model,
+          level: lvl,
+          sheetId,
+          sheetIndexPos: 2 + draftNonCover.length,
+          sheetCount: 99,
+        }),
+      )
+      rcpIdx += 1
+    }
+  }
+
+  const explicitRoofPlanOverride = !isSuppressingFullSpread && sheetOv?.roofPlan === true
+  const shouldEmitRoofPlan =
+    flags.roofPlan !== false &&
+    (model.allRoofSegments.length >= 2 ||
+      model.allRoofFeatures.length > 0 ||
+      model.gutters.length > 0 ||
+      (explicitRoofPlanOverride && model.allRoofSegments.length > 0))
+  if (shouldEmitRoofPlan) {
+    const roofSheetNum = Math.max(90, lastRcpNum + 1, model.levels.length + 1)
+    const roofSheetId = `A1.${String(roofSheetNum).padStart(2, '0')}`
+    draftNonCover.push(
+      buildRoofPlanSheet({
+        model,
+        sheetId: roofSheetId,
+        sheetIndexPos: 2 + draftNonCover.length,
+        sheetCount: 99,
+      }),
+    )
+  }
+
+  if (flags.elevations) {
+    const elevs = buildElevationSheets({
+      model,
+      startIndexPos: 2 + draftNonCover.length,
+      sheetCount: 99,
+    })
+    draftNonCover.push(...elevs)
+  }
+
+  if (flags.sections) {
+    draftNonCover.push(
+      ...buildSectionSheets({
+        model,
+        startIndexPos: 2 + draftNonCover.length,
+        sheetCount: 99,
+      }),
+    )
+  }
+
+  if (flags.schedules) {
+    draftNonCover.push(
+      buildSchedulesSheet({
+        model,
+        schedules,
+        sheetIndexPos: 2 + draftNonCover.length,
+        sheetCount: 99,
+      }),
+    )
+  }
+
+  const explicitInteriorElevOverride = !isSuppressingFullSpread && sheetOv?.interiorElevations === true
+  if (flags.interiorElevations !== false) {
+    draftNonCover.push(
+      ...buildInteriorElevationSheets({
+        model,
+        startIndexPos: 2 + draftNonCover.length,
+        sheetCount: 99,
+        includeEmptyWetRooms: explicitInteriorElevOverride,
+      }),
+    )
+  }
+
+  if (flags.structural) {
+    draftNonCover.push(
+      ...buildStructuralSheets({
+        model,
+        startIndexPos: 2 + draftNonCover.length,
+        sheetCount: 99,
+      }),
+    )
+  }
+
+  if (flags.mechanical) {
+    draftNonCover.push(
+      ...buildMechanicalSheets({
+        model,
+        startIndexPos: 2 + draftNonCover.length,
+        sheetCount: 99,
+      }),
+    )
+  }
+
+  if (flags.plumbing) {
+    draftNonCover.push(
+      ...buildPlumbingSheets({
+        model,
+        startIndexPos: 2 + draftNonCover.length,
+        sheetCount: 99,
+      }),
+    )
+  }
+
+  if (flags.electrical) {
+    draftNonCover.push(
+      ...buildElectricalSheets({
+        model,
+        startIndexPos: 2 + draftNonCover.length,
+        sheetCount: 99,
+      }),
+    )
+  }
+
+  const totalCount = (flags.cover ? 1 : 0) + draftNonCover.length
+
+  // Stamp exact `SHEET (k OF N)` into title-block text primitives without rebuilding geometry (`DOC-C1`)
+  const offset = flags.cover ? 2 : 1
+  const finalizedNonCover: SheetDocument[] = draftNonCover.map((sheet, idx) => {
+    const actualPos = offset + idx
+    const patchedPrimitives = sheet.primitives.map((pr) =>
+      pr.kind === 'text' && /^SHEET \(\d+ OF 99\)$/.test(pr.text)
+        ? { ...pr, text: `SHEET (${actualPos} OF ${totalCount})` }
+        : pr,
+    )
+    return { ...sheet, primitives: patchedPrimitives }
+  })
+
+  const sheetIndex: Array<{
+    readonly sheetId: string
+    readonly discipline: SheetDiscipline
+    readonly title: string
+    readonly scaleLabel: string
+  }> = []
+
+  if (flags.cover) {
+    sheetIndex.push({
+      sheetId: 'G0.01',
+      discipline: 'G',
+      title: 'Cover Sheet & Index',
+      scaleLabel: 'N.T.S.',
+    })
+  }
+  for (const s of finalizedNonCover) {
+    sheetIndex.push({
+      sheetId: s.sheetId,
+      discipline: s.discipline,
+      title: s.title,
+      scaleLabel: s.scaleLabel,
+    })
+  }
+
+  const sheets: SheetDocument[] = []
+  if (flags.cover) {
+    sheets.push(
+      buildCoverSheet({
+        model,
+        schedules,
+        audit,
+        sheetIndex,
+        sheetIndexPos: 1,
+        sheetCount: totalCount,
+      }),
+    )
+  }
+  sheets.push(...finalizedNonCover)
+
+  const draftingAudit = auditDocumentSetDrafting(sheets)
+
+  const compiledResult: CompiledDocumentSet = {
+    model,
+    schedules,
+    audit,
+    draftingAudit,
+    sheets,
+    sheetIndex,
+  }
+
+  if (canMemo) {
+    let bucket = COMPILE_MEMO.get(nodes)
+    if (!bucket) {
+      bucket = new Map<string, MemoEntry>()
+      COMPILE_MEMO.set(nodes, bucket)
+    } else if (bucket.size >= MAX_OVERRIDES_PER_SCENE && !bucket.has(cacheKey)) {
+      const oldestKey = bucket.keys().next().value
+      if (oldestKey !== undefined) bucket.delete(oldestKey)
+    }
+    bucket.set(cacheKey, {
+      keys: nodeKeys,
+      refs: nodeKeys.map((k) => nodes[k]),
+      result: compiledResult,
+    })
+  }
+
+  return compiledResult
+}

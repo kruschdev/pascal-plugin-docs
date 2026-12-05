@@ -1,0 +1,9 @@
+node_modules/
+dist/
+out/
+.agent/
+*.tsbuildinfo
+.DS_Store
+GEMINI_INFLIGHT.md
+*task.md
+*.db*
