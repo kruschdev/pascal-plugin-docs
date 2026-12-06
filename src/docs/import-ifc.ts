@@ -3275,7 +3275,16 @@ export function importIfc4ToScene(ifcText: string, options: IfcImportOptions = {
         const dir = solid.extrudeDir ?? [0, 0, 1]
         const wA = mat4Pt(combMat, [0, 0, 0])
         const wB = mat4Pt(combMat, [dir[0] * depth, dir[1] * depth, dir[2] * depth])
-        const pset = ex.getPset(sid, psetName) ?? {}
+        const fallbackPsetName =
+          psetName === 'Pset_PascalPlumbing'
+            ? 'Pset_PascalHvac'
+            : psetName === 'Pset_PascalHvac'
+              ? 'Pset_PascalPlumbing'
+              : ''
+        const pset =
+          ex.getPset(sid, psetName) ??
+          (fallbackPsetName ? ex.getPset(sid, fallbackPsetName) : undefined) ??
+          {}
         const tag = asStr(ent.args[7])
         const runKey = `${storey.pascalLevelId}::${typeof pset.PascalId === 'string' ? pset.PascalId : tag || `seg_${sid}`}`
         const arr = groups.get(runKey) ?? []
@@ -3333,6 +3342,33 @@ export function importIfc4ToScene(ifcText: string, options: IfcImportOptions = {
       if (path.length < 2) continue
       const first = segs[0]!
       const diaIn = first.radiusM ? Number((first.radiusM * 2 * M_TO_INCH).toFixed(2)) : 2
+      if (mergedPset.NodeType === 'hvac:duct-run') {
+        const ductId = nextId('duct', typeof mergedPset.PascalId === 'string' ? mergedPset.PascalId : undefined)
+        const baseName =
+          typeof mergedPset.RunName === 'string' && mergedPset.RunName
+            ? mergedPset.RunName
+            : first.name.replace(/\s+#\d+$/, '') || `Duct Run ${stats.ductRuns + 1}`
+        registerNode(
+          {
+            object: 'node',
+            id: ductId,
+            type: 'hvac:duct-run',
+            name: baseName,
+            parentId: first.storey.pascalLevelId,
+            visible: true,
+            system: typeof mergedPset.System === 'string' && mergedPset.System ? mergedPset.System : 'refrigerant-lineset',
+            shape: 'round',
+            diameter: typeof mergedPset.DiameterIn === 'number' ? mergedPset.DiameterIn : diaIn,
+            airflowCfm: 0,
+            insulationR: 0,
+            path,
+            metadata: {},
+          },
+          first.storey.pascalLevelId,
+        )
+        stats.ductRuns++
+        continue
+      }
       const pipeId = nextId('pipe', typeof mergedPset.PascalId === 'string' ? mergedPset.PascalId : undefined)
       const baseName =
         typeof mergedPset.RunName === 'string' && mergedPset.RunName
@@ -3365,6 +3401,36 @@ export function importIfc4ToScene(ifcText: string, options: IfcImportOptions = {
       const { path, mergedPset } = stitchSegments(segs)
       if (path.length < 2) continue
       const first = segs[0]!
+      if (mergedPset.NodeType === 'plumbing:pipe-run') {
+        const diaIn = first.radiusM ? Number((first.radiusM * 2 * M_TO_INCH).toFixed(2)) : 4
+        const pipeId = nextId('pipe', typeof mergedPset.PascalId === 'string' ? mergedPset.PascalId : undefined)
+        const baseName =
+          typeof mergedPset.RunName === 'string' && mergedPset.RunName
+            ? mergedPset.RunName
+            : first.name.replace(/\s+#\d+$/, '') || `Pipe Run ${stats.pipeRuns + 1}`
+        registerNode(
+          {
+            object: 'node',
+            id: pipeId,
+            type: 'plumbing:pipe-run',
+            name: baseName,
+            parentId: first.storey.pascalLevelId,
+            visible: true,
+            system: typeof mergedPset.System === 'string' && mergedPset.System ? mergedPset.System : 'dryer-vent',
+            material: typeof mergedPset.Material === 'string' ? mergedPset.Material : '',
+            nominalSize:
+              typeof mergedPset.NominalSize === 'string' && mergedPset.NominalSize
+                ? mergedPset.NominalSize
+                : `${diaIn}"`,
+            slopeInPerFt: 0,
+            path,
+            metadata: {},
+          },
+          first.storey.pascalLevelId,
+        )
+        stats.pipeRuns++
+        continue
+      }
       const isRect =
         typeof mergedPset.Shape === 'string'
           ? mergedPset.Shape.toLowerCase() === 'rectangular'
@@ -3494,6 +3560,8 @@ export function importIfc4ToScene(ifcText: string, options: IfcImportOptions = {
       { ifcType: 'IFCSANITARYTERMINAL', defaultNodeType: 'plumbing:fixture' },
       { ifcType: 'IFCVALVE', defaultNodeType: 'plumbing:equipment', defaultSubKind: { equipmentKind: 'shutoff-prv' } },
       { ifcType: 'IFCBOILER', defaultNodeType: 'plumbing:equipment', defaultSubKind: { equipmentKind: 'water-heater' } },
+      { ifcType: 'IFCTANK', defaultNodeType: 'plumbing:equipment', defaultSubKind: { equipmentKind: 'expansion-tank' } },
+      { ifcType: 'IFCFLOWMETER', defaultNodeType: 'plumbing:equipment', defaultSubKind: { equipmentKind: 'gas-meter' } },
       { ifcType: 'IFCFLOWTREATMENTDEVICE', defaultNodeType: 'plumbing:equipment' },
     ]
     for (const spec of mepDeviceIfcTypes) {
@@ -3507,6 +3575,15 @@ export function importIfc4ToScene(ifcText: string, options: IfcImportOptions = {
         const rotY = typeof pset?.RotationRad === 'number' ? pset.RotationRad : Math.atan2(worldMat[4], worldMat[0])
         const devId = nextId('mep', typeof pset?.PascalId === 'string' ? pset.PascalId : undefined)
         const pos = ifcToPascal3([worldMat[3], worldMat[7], worldMat[11] - storey.worldZBase], offsetXZ)
+        const predefinedToken = (asEnum(ent.args[8]) ?? '').replace(/^\.|\.$/g, '').toUpperCase()
+        const inferredSubKind: Record<string, string> = { ...(spec.defaultSubKind ?? {}) }
+        if (spec.ifcType === 'IFCTANK' && predefinedToken === 'STORAGE') {
+          inferredSubKind.equipmentKind = 'storage-tank'
+        } else if (spec.ifcType === 'IFCFLOWMETER' && predefinedToken === 'WATERMETER') {
+          inferredSubKind.equipmentKind = 'water-meter'
+        } else if (spec.ifcType === 'IFCVALVE' && predefinedToken === 'ISOLATING') {
+          inferredSubKind.equipmentKind = 'shutoff-valve'
+        }
         registerNode(
           {
             object: 'node',
@@ -3517,7 +3594,7 @@ export function importIfc4ToScene(ifcText: string, options: IfcImportOptions = {
             visible: true,
             position: pos,
             rotation: round4(rotY),
-            ...(spec.defaultSubKind ?? {}),
+            ...inferredSubKind,
             ...(typeof pset?.RoomName === 'string' ? { roomName: pset.RoomName } : {}),
             ...(typeof pset?.DeviceKind === 'string' ? { deviceKind: pset.DeviceKind } : {}),
             ...(typeof pset?.EquipmentKind === 'string' ? { equipmentKind: pset.EquipmentKind } : {}),

@@ -101,7 +101,7 @@ export const docsHostPanel: EditorHostPanel = {
     'Compile any Pascal building and coordinated trade nodes into live to-scale architectural permit-draft sets and Revit-ready IFC4 BIM files — or ingest AutoCAD DXF floorplans, calibrated 2D blueprint underlays, A5.1 schedules, and multimodal BlueprintSpec JSON directly into live 3D Pascal geometry.',
   category: 'Architecture & Drafting',
   creator: {
-    name: 'Kevin Ruschman (@kruschdev)',
+    name: '@kruschdev',
     url: 'https://github.com/kruschdev',
   },
   pluginUrl: 'https://github.com/kruschdev/pascal-plugin-docs',

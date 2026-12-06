@@ -39,6 +39,8 @@ export type IfcExportOptions = {
   includeMep?: boolean
   /** Optional ISO-8601 timestamp override for deterministic STEP FILE_NAME output. */
   timestampIso?: string
+  /** Optional IFC STEP schema header (`'IFC4'` default, or `'IFC4X3_ADD2'` for IFC 4.3 hosts like MutinyBIM). */
+  schema?: 'IFC4' | 'IFC4X3_ADD2'
   /** Optional unified `PascalBomDocument` (`pascal-bom/1.0`) to embed as IFC4 `IFCCOSTSCHEDULE` + `IFCCOSTITEM` hierarchy. */
   bom?: PascalBomDocument
 }
@@ -474,18 +476,66 @@ class StepWriter {
     )
   }
 
+  createTypedPset(
+    ownerHistoryId: number,
+    psetName: string,
+    seed: string,
+    entries: Array<{ name: string; ifcType: string; value: string | number | boolean }>,
+  ): number | null {
+    const propIds: number[] = []
+    for (const entry of entries) {
+      let valLit: string
+      if (typeof entry.value === 'boolean') {
+        valLit = `${entry.ifcType}(${entry.value ? '.T.' : '.F.'})`
+      } else if (typeof entry.value === 'number') {
+        if (!Number.isFinite(entry.value)) continue
+        valLit = `${entry.ifcType}(${fmtNum(entry.value)})`
+      } else {
+        if (!entry.value) continue
+        valLit = `${entry.ifcType}(${encodeStepString(entry.value)})`
+      }
+      propIds.push(this.add('IFCPROPERTYSINGLEVALUE', `${encodeStepString(entry.name)},$,${valLit},$`))
+    }
+    if (propIds.length === 0) return null
+    return this.add(
+      'IFCPROPERTYSET',
+      `${encodeStepString(deterministicIfcGuid(`${seed}:pset:${psetName}`))},#${ownerHistoryId},${encodeStepString(psetName)},$,(${propIds.map((id) => `#${id}`).join(',')})`,
+    )
+  }
+
+  attachTypedProperties(
+    ownerHistoryId: number,
+    elementId: number,
+    psetName: string,
+    seed: string,
+    entries: Array<{ name: string; ifcType: string; value: string | number | boolean }>,
+  ): void {
+    const psetId = this.createTypedPset(ownerHistoryId, psetName, seed, entries)
+    if (psetId === null) return
+    this.add(
+      'IFCRELDEFINESBYPROPERTIES',
+      `${encodeStepString(deterministicIfcGuid(`${seed}:reldef:${psetName}`))},#${ownerHistoryId},$,$,(#${elementId}),#${psetId}`,
+    )
+  }
+
   get count(): number {
     return this.nextId - 1
   }
 
-  render(projectName: string, author: string, organization: string, timestampIso?: string): string {
+  render(
+    projectName: string,
+    author: string,
+    organization: string,
+    timestampIso?: string,
+    schema: 'IFC4' | 'IFC4X3_ADD2' = 'IFC4',
+  ): string {
     const isoNow = (timestampIso ?? new Date().toISOString()).replace(/\.\d+Z$/, '').replace(/Z$/, '')
     const header = [
       'ISO-10303-21;',
       'HEADER;',
       "FILE_DESCRIPTION(('ViewDefinition [DesignTransferView_V1.0]'),'2;1');",
-      `FILE_NAME(${encodeStepString(`${projectName}.ifc`)},${encodeStepString(isoNow)},(${encodeStepString(author)}),(${encodeStepString(organization)}),'@kruschdev/pascal-plugin-docs IFC4 Exporter','Pascal 3D BIM Suite','');`,
-      "FILE_SCHEMA(('IFC4'));",
+      `FILE_NAME(${encodeStepString(`${projectName}.ifc`)},${encodeStepString(isoNow)},(${encodeStepString(author)}),(${encodeStepString(organization)}),'@kruschdev/pascal-plugin-docs IFC Exporter','Pascal 3D BIM Suite','');`,
+      `FILE_SCHEMA(('${schema}'));`,
       'ENDSEC;',
       'DATA;',
     ].join('\n')
@@ -1487,8 +1537,16 @@ export function exportSceneToIfc4(
         const depthIn = num(n.depthIn, 9.25)
         const widthM = Math.max(0.038, widthIn * INCH_TO_M)
         const depthM = Math.max(0.089, depthIn * INCH_TO_M)
-        const place = w.placement(storey.placementId, [p1[0], p1[1], elev], [0, 0, 1], [dx / len, dy / len, 0])
-        const rep = w.extrudedBoxRep(bodyCtxId, len, widthM, depthM, [len / 2, 0, 0])
+        const ux = dx / len
+        const uy = dy / len
+        // Extrude horizontally along the beam's span axis (local Z = [ux, uy, 0], local X = [-uy, ux, 0], local Y = [0, 0, +1] upright)
+        const place = w.placement(
+          storey.placementId,
+          [p1[0], p1[1], elev + depthM / 2],
+          [ux, uy, 0],
+          [-uy, ux, 0],
+        )
+        const rep = w.extrudedBoxRep(bodyCtxId, widthM, depthM, len, [0, 0, 0])
         const beamId = w.add(
           'IFCBEAM',
           `${encodeStepString(deterministicIfcGuid(`beam:${n.id}`))},#${ownerHistoryId},${encodeStepString(n.name ?? n.id)},$,$,#${place},#${rep},${encodeStepString(n.id)},.BEAM.`,
@@ -1544,7 +1602,134 @@ export function exportSceneToIfc4(
   }
 
   // 9. MEP Linear Runs (Pipes, Ducts, Conduits) + Equipment / Panels / Fixtures / Terminals
+  const sharedTypeBuckets = new Map<
+    string,
+    {
+      ifcTypeEntity: string
+      typeName: string
+      predefinedType: string
+      isFurniture: boolean
+      manufacturer?: string
+      modelLabel?: string
+      voltage?: number
+      members: number[]
+    }
+  >()
+  const registerSharedType = (
+    key: string,
+    ifcTypeEntity: string,
+    typeName: string,
+    predefinedType: string,
+    elementId: number,
+    opts?: { isFurniture?: boolean; manufacturer?: string; modelLabel?: string; voltage?: number },
+  ): void => {
+    let bucket = sharedTypeBuckets.get(key)
+    if (!bucket) {
+      bucket = {
+        ifcTypeEntity,
+        typeName,
+        predefinedType,
+        isFurniture: Boolean(opts?.isFurniture),
+        manufacturer: opts?.manufacturer,
+        modelLabel: opts?.modelLabel,
+        voltage: opts?.voltage,
+        members: [],
+      }
+      sharedTypeBuckets.set(key, bucket)
+    } else {
+      if (bucket.manufacturer !== opts?.manufacturer) bucket.manufacturer = undefined
+      if (bucket.modelLabel !== opts?.modelLabel) bucket.modelLabel = undefined
+      if (bucket.voltage !== opts?.voltage) bucket.voltage = undefined
+    }
+    bucket.members.push(elementId)
+  }
+
   if (includeMep) {
+    type DistributionSystemSpec = {
+      key: string
+      name: string
+      predefinedType: string
+      members: number[]
+    }
+    const distSystems = new Map<string, DistributionSystemSpec>()
+    const assignToDistSystem = (key: string, name: string, predefinedType: string, elementId: number): void => {
+      let sys = distSystems.get(key)
+      if (!sys) {
+        sys = { key, name, predefinedType, members: [] }
+        distSystems.set(key, sys)
+      }
+      sys.members.push(elementId)
+    }
+
+    const materialBuckets = new Map<string, number[]>()
+    const assignMaterial = (materialName: string, elementId: number): void => {
+      let list = materialBuckets.get(materialName)
+      if (!list) {
+        list = []
+        materialBuckets.set(materialName, list)
+      }
+      list.push(elementId)
+    }
+
+    const resolvePipeMaterialName = (raw: unknown, systemStr: string): string => {
+      const m = String(raw ?? '').toLowerCase().trim()
+      if (m.includes('pex')) return 'PEX'
+      if (m.includes('cpvc')) return 'CPVC'
+      if (m.includes('pvc')) return 'PVC'
+      if (m.includes('abs')) return 'ABS'
+      if (m.includes('copper')) return 'Copper'
+      if (m.includes('cast')) return 'Cast Iron'
+      if (m.includes('black')) return 'Black Steel'
+      if (m.includes('galv')) return 'Galvanized'
+      if (m.includes('csst')) return 'CSST'
+      if (m.includes('steel')) return 'Steel'
+      if (systemStr.includes('gas')) return 'Black Steel'
+      if (systemStr.includes('refriger') || systemStr.includes('lineset')) return 'Copper'
+      if (systemStr.includes('condensate') || systemStr.includes('drain') || systemStr.includes('dwv') || systemStr.includes('vent')) return 'PVC'
+      return 'PEX'
+    }
+
+    const resolvePipeSystemSpec = (raw: unknown): { key: string; name: string; predefinedType: string } => {
+      const s = String(raw ?? '').toLowerCase().trim()
+      if (s.includes('hot')) return { key: 'pipe:dhw', name: 'Domestic Hot Water', predefinedType: '.DOMESTICHOTWATER.' }
+      if (s.includes('cold')) return { key: 'pipe:dcw', name: 'Domestic Cold Water', predefinedType: '.DOMESTICCOLDWATER.' }
+      if (s.includes('vent')) return { key: 'pipe:vent', name: 'Sanitary Vent', predefinedType: '.VENT.' }
+      if (s.includes('gas')) return { key: 'pipe:gas', name: 'Fuel Gas', predefinedType: '.GAS.' }
+      if (s.includes('refriger') || s.includes('lineset')) return { key: 'pipe:refrig', name: 'HVAC Refrigeration', predefinedType: '.REFRIGERATION.' }
+      if (s.includes('condensate') || s.includes('drain') || s.includes('dwv') || s.includes('sewer') || s.includes('waste')) {
+        return { key: 'pipe:waste', name: 'Sanitary Wastewater', predefinedType: '.WASTEWATER.' }
+      }
+      return { key: 'pipe:dcw', name: 'Domestic Cold Water', predefinedType: '.DOMESTICCOLDWATER.' }
+    }
+
+    const resolveDuctSystemSpec = (raw: unknown, nameStr: string): { key: string; name: string; predefinedType: string } => {
+      const s = `${String(raw ?? '')} ${nameStr}`.toLowerCase()
+      if (s.includes('exhaust') || s.includes('dryer')) return { key: 'duct:exhaust', name: 'HVAC Exhaust Air', predefinedType: '.EXHAUST.' }
+      if (s.includes('fresh') || s.includes('erv') || s.includes('hrv') || s.includes('outdoor') || s.includes('ventil')) {
+        return { key: 'duct:ventilation', name: 'HVAC Ventilation', predefinedType: '.VENTILATION.' }
+      }
+      if (s.includes('return')) return { key: 'duct:return', name: 'HVAC Return Air', predefinedType: '.AIRCONDITIONING.' }
+      return { key: 'duct:supply', name: 'HVAC Supply Air', predefinedType: '.AIRCONDITIONING.' }
+    }
+
+    type PortEndpoint = {
+      portId: number
+      worldPt: [number, number, number]
+      systemKey: string
+      connected: boolean
+    }
+    const openPorts: PortEndpoint[] = []
+    const connectedPairs = new Set<string>()
+    const connectPorts = (aId: number, bId: number, seed: string): void => {
+      const pairKey = aId < bId ? `${aId}:${bId}` : `${bId}:${aId}`
+      if (connectedPairs.has(pairKey)) return
+      connectedPairs.add(pairKey)
+      w.add(
+        'IFCRELCONNECTSPORTS',
+        `${encodeStepString(deterministicIfcGuid(`rel:port:${seed}`))},#${ownerHistoryId},$,$,#${aId},#${bId},$`,
+      )
+    }
+
     const emitLinearRun = (
       n: AnyNode,
       ifcEntity: 'IFCPIPESEGMENT' | 'IFCDUCTSEGMENT' | 'IFCCABLECARRIERSEGMENT',
@@ -1554,11 +1739,24 @@ export function exportSceneToIfc4(
       sizeB: number,
       psetName: string,
       props: Record<string, string | number | boolean | undefined>,
+      extra?: {
+        systemSpec?: { key: string; name: string; predefinedType: string }
+        materialName?: string
+        nominalDiameterM?: number
+      },
     ): number => {
       const pathPts = Array.isArray(n.path) ? n.path.filter(isFiniteVec3) : []
       if (pathPts.length < 2) return 0
       const storey = getStoreyForNode(n)
       let segCount = 0
+      let prevEndPort: PortEndpoint | null = null
+      const portDomain = ifcEntity === 'IFCPIPESEGMENT' ? '.PIPE.' : ifcEntity === 'IFCDUCTSEGMENT' ? '.DUCT.' : '.CABLE.'
+      const portPset =
+        ifcEntity === 'IFCPIPESEGMENT'
+          ? 'Pset_DistributionPortTypePipe'
+          : ifcEntity === 'IFCDUCTSEGMENT'
+            ? 'Pset_DistributionPortTypeDuct'
+            : 'Pset_DistributionPortTypeCable'
       for (let i = 1; i < pathPts.length; i++) {
         const a = toIfcPt(pathPts[i - 1]!)
         const b = toIfcPt(pathPts[i]!)
@@ -1580,6 +1778,63 @@ export function exportSceneToIfc4(
           `${encodeStepString(deterministicIfcGuid(segSeed))},#${ownerHistoryId},${encodeStepString(`${n.name ?? n.id} #${i}`)},$,$,#${place},#${rep},${encodeStepString(n.id)},${predefinedType}`,
         )
         storey.elements.push(segId)
+        if (extra?.systemSpec) {
+          assignToDistSystem(extra.systemSpec.key, extra.systemSpec.name, extra.systemSpec.predefinedType, segId)
+        }
+        if (extra?.materialName) {
+          assignMaterial(extra.materialName, segId)
+        }
+        if (ifcEntity === 'IFCPIPESEGMENT' && extra?.nominalDiameterM && extra.nominalDiameterM > 0) {
+          w.attachTypedProperties(ownerHistoryId, segId, 'Pset_PipeSegmentTypeCommon', segSeed, [
+            { name: 'NominalDiameter', ifcType: 'IFCPOSITIVELENGTHMEASURE', value: extra.nominalDiameterM },
+          ])
+        }
+        if (ifcEntity === 'IFCPIPESEGMENT' || ifcEntity === 'IFCDUCTSEGMENT') {
+          const p0Place = w.placement(place, [0, 0, 0], [0, 0, -1], [1, 0, 0])
+          const p1Place = w.placement(place, [0, 0, len], [0, 0, 1], [1, 0, 0])
+          const sysEnum = extra?.systemSpec?.predefinedType ?? '$'
+          const p0Id = w.add(
+            'IFCDISTRIBUTIONPORT',
+            `${encodeStepString(deterministicIfcGuid(`${segSeed}:p0`))},#${ownerHistoryId},'Start',$,$,#${p0Place},$,.SINK.,${portDomain},${sysEnum}`,
+          )
+          const p1Id = w.add(
+            'IFCDISTRIBUTIONPORT',
+            `${encodeStepString(deterministicIfcGuid(`${segSeed}:p1`))},#${ownerHistoryId},'End',$,$,#${p1Place},$,.SOURCE.,${portDomain},${sysEnum}`,
+          )
+          w.add(
+            'IFCRELNESTS',
+            `${encodeStepString(deterministicIfcGuid(`${segSeed}:ports`))},#${ownerHistoryId},$,$,#${segId},(#${p0Id},#${p1Id})`,
+          )
+          const portEntries =
+            ifcEntity === 'IFCPIPESEGMENT'
+              ? [{ name: 'NominalDiameter', ifcType: 'IFCPOSITIVELENGTHMEASURE', value: extra?.nominalDiameterM ?? sizeA }]
+              : profileKind === 'rect'
+                ? [
+                    { name: 'NominalWidth', ifcType: 'IFCPOSITIVELENGTHMEASURE', value: sizeA },
+                    { name: 'NominalHeight', ifcType: 'IFCPOSITIVELENGTHMEASURE', value: sizeB },
+                  ]
+                : [{ name: 'NominalDiameter', ifcType: 'IFCPOSITIVELENGTHMEASURE', value: sizeA }]
+          w.attachTypedProperties(ownerHistoryId, p0Id, portPset, `${segSeed}:p0`, portEntries)
+          w.attachTypedProperties(ownerHistoryId, p1Id, portPset, `${segSeed}:p1`, portEntries)
+          const worldA: [number, number, number] = [a[0], a[1], a[2] + storey.elevation]
+          const worldB: [number, number, number] = [b[0], b[1], b[2] + storey.elevation]
+          const sysKey = extra?.systemSpec?.key ?? ifcEntity
+          if (prevEndPort !== null) {
+            connectPorts(prevEndPort.portId, p0Id, `${segSeed}:chain`)
+            prevEndPort.connected = true
+            openPorts.push({ portId: p0Id, worldPt: worldA, systemKey: sysKey, connected: true })
+          } else {
+            openPorts.push({ portId: p0Id, worldPt: worldA, systemKey: sysKey, connected: false })
+          }
+          const endPort: PortEndpoint = {
+            portId: p1Id,
+            worldPt: worldB,
+            systemKey: sysKey,
+            connected: false,
+          }
+          openPorts.push(endPort)
+          prevEndPort = endPort
+        }
         if (segCount === 0) {
           w.attachProperties(ownerHistoryId, segId, psetName, segSeed, {
             ...props,
@@ -1597,43 +1852,116 @@ export function exportSceneToIfc4(
       return segCount
     }
 
+    const panelIfcIds = new Map<string, number>()
+    let primaryPanelIfcId: number | null = null
+    const circuitDevices = new Map<
+      string,
+      { panelId: string | null; circuitNumber: number; members: number[] }
+    >()
+
     for (const n of allNodes) {
       if (n.type === 'plumbing:pipe-run') {
+        const sysStr = String(n.system ?? '').toLowerCase()
         const diaM = parseNominalInchesToM(n.nominalSize, 0.0508)
-        stats.pipes += emitLinearRun(n, 'IFCPIPESEGMENT', '.RIGIDSEGMENT.', 'round', diaM, diaM, 'Pset_PascalPlumbing', {
-          PascalId: String(n.id),
-          System: String(n.system ?? ''),
-          Material: String(n.material ?? ''),
-          NominalSize: String(n.nominalSize ?? ''),
-          SlopeInPerFt: num(n.slopeInPerFt, 0),
-        })
+        if (sysStr.includes('dryer')) {
+          stats.ducts += emitLinearRun(
+            n,
+            'IFCDUCTSEGMENT',
+            '.RIGIDSEGMENT.',
+            'round',
+            diaM,
+            diaM,
+            'Pset_PascalPlumbing',
+            {
+              PascalId: String(n.id),
+              NodeType: String(n.type),
+              System: String(n.system ?? ''),
+              Material: String(n.material ?? ''),
+              NominalSize: String(n.nominalSize ?? ''),
+            },
+            { systemSpec: resolveDuctSystemSpec('exhaust', String(n.name ?? 'Dryer Exhaust')) },
+          )
+        } else {
+          stats.pipes += emitLinearRun(
+            n,
+            'IFCPIPESEGMENT',
+            '.RIGIDSEGMENT.',
+            'round',
+            diaM,
+            diaM,
+            'Pset_PascalPlumbing',
+            {
+              PascalId: String(n.id),
+              NodeType: String(n.type),
+              System: String(n.system ?? ''),
+              Material: String(n.material ?? ''),
+              NominalSize: String(n.nominalSize ?? ''),
+              SlopeInPerFt: num(n.slopeInPerFt, 0),
+            },
+            {
+              systemSpec: resolvePipeSystemSpec(n.system),
+              materialName: resolvePipeMaterialName(n.material, sysStr),
+              nominalDiameterM: diaM,
+            },
+          )
+        }
       } else if (n.type === 'hvac:duct-run') {
-        const isRect = String(n.shape ?? '').toLowerCase() === 'rectangular'
-        const widthIn = num(n.width, 8)
-        const heightIn = num(n.height, 8)
-        const diameterIn = num(n.diameter, 8)
-        const wM = Math.max(0.05, widthIn * INCH_TO_M)
-        const hM = Math.max(0.05, heightIn * INCH_TO_M)
-        const dM = Math.max(0.03, diameterIn * INCH_TO_M)
-        stats.ducts += emitLinearRun(
-          n,
-          'IFCDUCTSEGMENT',
-          '.RIGIDSEGMENT.',
-          isRect ? 'rect' : 'round',
-          isRect ? wM : dM,
-          isRect ? hM : dM,
-          'Pset_PascalHvac',
-          {
-            PascalId: String(n.id),
-            System: String(n.system ?? ''),
-            Shape: String(n.shape ?? ''),
-            WidthIn: isRect ? widthIn : undefined,
-            HeightIn: isRect ? heightIn : undefined,
-            DiameterIn: !isRect ? diameterIn : undefined,
-            AirflowCfm: num(n.airflowCfm, 0),
-            InsulationR: num(n.insulationR, 0),
-          },
-        )
+        const sysStr = String(n.system ?? '').toLowerCase()
+        const isRefrig = sysStr.includes('refriger') || sysStr.includes('lineset')
+        const isCondensate = sysStr.includes('condensate')
+        if (isRefrig || isCondensate) {
+          const diaM = parseNominalInchesToM(n.nominalSize ?? (typeof n.diameter === 'number' ? `${n.diameter}"` : '3/4"'), 0.01905)
+          stats.pipes += emitLinearRun(
+            n,
+            'IFCPIPESEGMENT',
+            '.RIGIDSEGMENT.',
+            'round',
+            diaM,
+            diaM,
+            'Pset_PascalHvac',
+            {
+              PascalId: String(n.id),
+              NodeType: String(n.type),
+              System: String(n.system ?? ''),
+              DiameterIn: Math.round((diaM / INCH_TO_M) * 1e4) / 1e4,
+            },
+            {
+              systemSpec: isRefrig
+                ? { key: 'pipe:refrig', name: 'HVAC Refrigeration', predefinedType: '.REFRIGERATION.' }
+                : { key: 'pipe:waste', name: 'HVAC Condensate Drain', predefinedType: '.WASTEWATER.' },
+              materialName: isRefrig ? 'Copper' : 'PVC',
+              nominalDiameterM: diaM,
+            },
+          )
+        } else {
+          const isRect = String(n.shape ?? '').toLowerCase() === 'rectangular'
+          const widthIn = num(n.width, 8)
+          const heightIn = num(n.height, 8)
+          const diameterIn = num(n.diameter, 8)
+          const wM = Math.max(0.05, widthIn * INCH_TO_M)
+          const hM = Math.max(0.05, heightIn * INCH_TO_M)
+          const dM = Math.max(0.03, diameterIn * INCH_TO_M)
+          stats.ducts += emitLinearRun(
+            n,
+            'IFCDUCTSEGMENT',
+            '.RIGIDSEGMENT.',
+            isRect ? 'rect' : 'round',
+            isRect ? wM : dM,
+            isRect ? hM : dM,
+            'Pset_PascalHvac',
+            {
+              PascalId: String(n.id),
+              System: String(n.system ?? ''),
+              Shape: String(n.shape ?? ''),
+              WidthIn: isRect ? widthIn : undefined,
+              HeightIn: isRect ? heightIn : undefined,
+              DiameterIn: !isRect ? diameterIn : undefined,
+              AirflowCfm: num(n.airflowCfm, 0),
+              InsulationR: num(n.insulationR, 0),
+            },
+            { systemSpec: resolveDuctSystemSpec(n.system, String(n.name ?? '')) },
+          )
+        }
       } else if (n.type === 'electrical:conduit-run') {
         const diaM = parseNominalInchesToM(n.tradeSize, 0.019)
         stats.conduits += emitLinearRun(
@@ -1673,6 +2001,8 @@ export function exportSceneToIfc4(
           `${encodeStepString(deterministicIfcGuid(`panel:${n.id}`))},#${ownerHistoryId},${encodeStepString(n.name ?? n.id)},$,$,#${place},#${rep},${encodeStepString(n.id)},.DISTRIBUTIONBOARD.`,
         )
         storey.elements.push(panelId)
+        panelIfcIds.set(String(n.id), panelId)
+        if (primaryPanelIfcId === null) primaryPanelIfcId = panelId
         w.attachProperties(ownerHistoryId, panelId, 'Pset_PascalElectricalPanel', String(n.id), {
           PascalId: String(n.id),
           BusRatingAmps: num(n.busRatingAmps, 200),
@@ -1685,6 +2015,9 @@ export function exportSceneToIfc4(
           HeightM: hM,
           RotationRad: rotY,
         })
+        w.attachTypedProperties(ownerHistoryId, panelId, 'Pset_ElectricalDeviceCommon', `panel:${n.id}`, [
+          { name: 'RatedVoltage', ifcType: 'IFCELECTRICVOLTAGEMEASURE', value: 240 },
+        ])
         stats.equipmentAndFixtures++
       } else if (
         n.type === 'electrical:device' ||
@@ -1698,34 +2031,55 @@ export function exportSceneToIfc4(
         const storey = getStoreyForNode(n)
         const rotY = resolveYaw(n)
         let ifcType = 'IFCBUILDINGELEMENTPROXY'
+        let ifcTypeEntity = ''
+        let typeFamilyKey = ''
+        let typeLabel = ''
         let predefined = '.NOTDEFINED.'
         let sx = 0.25
         let sy = 0.25
         let sz = 0.25
+        let ratedVoltage: number | undefined
         if (n.type === 'electrical:device') {
-          const kind = String(n.deviceKind ?? '').toLowerCase()
+          const kind = String(n.deviceKind ?? 'receptacle').toLowerCase()
           ifcType = kind.includes('light') || kind.includes('recessed') ? 'IFCLIGHTFIXTURE' : kind.includes('switch') ? 'IFCSWITCHINGDEVICE' : 'IFCOUTLET'
+          ifcTypeEntity = `${ifcType}TYPE`
+          typeFamilyKey = `${ifcTypeEntity}:${kind}`
+          typeLabel = `Electrical ${kind}`
+          ratedVoltage = typeof n.voltage === 'number' && Number.isFinite(n.voltage) && n.voltage > 0 ? n.voltage : kind.includes('240') ? 240 : 120
           sx = 0.08
           sy = 0.06
           sz = 0.12
         } else if (n.type === 'hvac:equipment') {
           ifcType = 'IFCUNITARYEQUIPMENT'
+          ifcTypeEntity = 'IFCUNITARYEQUIPMENTTYPE'
+          const eqk = String(n.equipmentKind ?? 'hvac-unit').toLowerCase()
+          typeFamilyKey = `${ifcTypeEntity}:${eqk}`
+          typeLabel = `HVAC ${eqk}`
           sx = 0.65
           sy = 0.55
           sz = Math.max(0.2, num(n.heightM, 0.55))
         } else if (n.type === 'hvac:plenum') {
           ifcType = 'IFCDUCTFITTING'
+          predefined = '.JUNCTION.'
           sx = Math.max(0.2, num(n.widthIn, 18) * INCH_TO_M)
           sy = Math.max(0.2, num(n.depthIn, 18) * INCH_TO_M)
           sz = Math.max(0.2, num(n.heightIn, 14) * INCH_TO_M)
         } else if (n.type === 'hvac:terminal') {
           ifcType = 'IFCAIRTERMINAL'
+          ifcTypeEntity = 'IFCAIRTERMINALTYPE'
           predefined = '.REGISTER.'
+          const tk = String(n.terminalType ?? 'register').toLowerCase()
+          typeFamilyKey = `${ifcTypeEntity}:${tk}`
+          typeLabel = `Air Terminal ${tk}`
           sx = 0.3
           sy = 0.2
           sz = 0.06
         } else if (n.type === 'plumbing:fixture') {
           ifcType = 'IFCSANITARYTERMINAL'
+          ifcTypeEntity = 'IFCSANITARYTERMINALTYPE'
+          const fk = String(n.fixtureType ?? 'fixture').toLowerCase()
+          typeFamilyKey = `${ifcTypeEntity}:${fk}`
+          typeLabel = `Plumbing ${fk}`
           sx = 0.55
           sy = 0.45
           sz = 0.4
@@ -1743,6 +2097,18 @@ export function exportSceneToIfc4(
             sx = 0.45
             sy = 0.3
             sz = 0.68
+          } else if (eqKind.includes('expansion') || eqKind.includes('tank')) {
+            ifcType = 'IFCTANK'
+            predefined = eqKind.includes('expansion') ? '.EXPANSION.' : '.STORAGE.'
+            sx = 0.3
+            sy = 0.3
+            sz = 0.42
+          } else if (eqKind.includes('meter')) {
+            ifcType = 'IFCFLOWMETER'
+            predefined = eqKind.includes('gas') ? '.GASMETER.' : '.WATERMETER.'
+            sx = 0.32
+            sy = 0.22
+            sz = 0.34
           } else {
             ifcType = 'IFCFLOWTREATMENTDEVICE'
             predefined = '.NOTDEFINED.'
@@ -1759,6 +2125,45 @@ export function exportSceneToIfc4(
             : `${encodeStepString(deterministicIfcGuid(`mep:${n.id}`))},#${ownerHistoryId},${encodeStepString(n.name ?? n.id)},$,$,#${place},#${rep},${encodeStepString(n.id)},${predefined}`
         const eqId = w.add(ifcType, eqArgs)
         storey.elements.push(eqId)
+        if (ifcTypeEntity && typeFamilyKey) {
+          const mfrStr = typeof n.manufacturer === 'string' && n.manufacturer ? n.manufacturer : undefined
+          const skuStr = typeof n.sku === 'string' && n.sku ? n.sku : undefined
+          const disambiguatedTypeKey = [
+            typeFamilyKey,
+            ratedVoltage !== undefined ? `${ratedVoltage}V` : '',
+            mfrStr ?? '',
+            skuStr ?? '',
+          ]
+            .filter((part) => part.length > 0)
+            .join(':')
+          registerSharedType(disambiguatedTypeKey, ifcTypeEntity, skuStr ?? typeLabel, predefined, eqId, {
+            manufacturer: mfrStr,
+            modelLabel: skuStr ?? typeLabel,
+            voltage: ratedVoltage,
+          })
+        }
+        if (n.type === 'electrical:device') {
+          if (ratedVoltage !== undefined) {
+            w.attachTypedProperties(ownerHistoryId, eqId, 'Pset_ElectricalDeviceCommon', `mep:${n.id}`, [
+              { name: 'RatedVoltage', ifcType: 'IFCELECTRICVOLTAGEMEASURE', value: ratedVoltage },
+            ])
+          }
+          if (typeof n.circuitNumber === 'number' && Number.isFinite(n.circuitNumber) && n.circuitNumber > 0) {
+            const explicitPanelId =
+              typeof n.panelId === 'string' && n.panelId.length > 0 ? n.panelId : null
+            const cKey = `${explicitPanelId ?? 'primary'}:ckt:${n.circuitNumber}`
+            let ckt = circuitDevices.get(cKey)
+            if (!ckt) {
+              ckt = {
+                panelId: explicitPanelId,
+                circuitNumber: n.circuitNumber,
+                members: [],
+              }
+              circuitDevices.set(cKey, ckt)
+            }
+            ckt.members.push(eqId)
+          }
+        }
         w.attachProperties(ownerHistoryId, eqId, 'Pset_PascalMepDevice', String(n.id), {
           PascalId: String(n.id),
           NodeType: String(n.type),
@@ -1778,9 +2183,71 @@ export function exportSceneToIfc4(
         stats.equipmentAndFixtures++
       }
     }
+
+    // Cross-run port connectivity for touching endpoints on the same system (within 25 mm)
+    for (let i = 0; i < openPorts.length; i++) {
+      const pa = openPorts[i]!
+      if (pa.connected) continue
+      for (let j = i + 1; j < openPorts.length; j++) {
+        const pb = openPorts[j]!
+        if (pb.connected || pa.systemKey !== pb.systemKey) continue
+        const dist = Math.hypot(
+          pa.worldPt[0] - pb.worldPt[0],
+          pa.worldPt[1] - pb.worldPt[1],
+          pa.worldPt[2] - pb.worldPt[2],
+        )
+        if (dist <= 0.025) {
+          connectPorts(pa.portId, pb.portId, `touch:${pa.portId}:${pb.portId}`)
+          pa.connected = true
+          pb.connected = true
+          break
+        }
+      }
+    }
+
+    // Emit IfcDistributionSystem groups + IfcRelAssignsToGroup for ducts & pipes
+    for (const sys of distSystems.values()) {
+      if (sys.members.length === 0) continue
+      const sysId = w.add(
+        'IFCDISTRIBUTIONSYSTEM',
+        `${encodeStepString(deterministicIfcGuid(`distsys:${sys.key}`))},#${ownerHistoryId},${encodeStepString(sys.name)},$,$,${encodeStepString(sys.name)},${sys.predefinedType}`,
+      )
+      w.add(
+        'IFCRELASSIGNSTOGROUP',
+        `${encodeStepString(deterministicIfcGuid(`rel:distsys:${sys.key}`))},#${ownerHistoryId},$,$,(${sys.members.map((id) => `#${id}`).join(',')}),$,#${sysId}`,
+      )
+    }
+
+    // Emit IfcMaterial + IfcRelAssociatesMaterial for pipes
+    for (const [matName, members] of materialBuckets.entries()) {
+      if (members.length === 0) continue
+      const matId = w.add('IFCMATERIAL', `${encodeStepString(matName)},$,$`)
+      w.add(
+        'IFCRELASSOCIATESMATERIAL',
+        `${encodeStepString(deterministicIfcGuid(`rel:mat:${matName}`))},#${ownerHistoryId},$,$,(${members.map((id) => `#${id}`).join(',')}),#${matId}`,
+      )
+    }
+
+    // Emit IfcDistributionCircuit groups + IfcRelAssignsToGroup for electrical panel + served devices
+    for (const [cKey, ckt] of circuitDevices.entries()) {
+      const resolvedPanelIfcId =
+        ckt.panelId !== null ? (panelIfcIds.get(ckt.panelId) ?? null) : primaryPanelIfcId
+      const members =
+        resolvedPanelIfcId !== null ? [resolvedPanelIfcId, ...ckt.members] : [...ckt.members]
+      if (members.length === 0) continue
+      const cktName = `Circuit ${ckt.circuitNumber}`
+      const cktId = w.add(
+        'IFCDISTRIBUTIONCIRCUIT',
+        `${encodeStepString(deterministicIfcGuid(`ckt:${cKey}`))},#${ownerHistoryId},${encodeStepString(cktName)},$,$,${encodeStepString(cktName)},.ELECTRICAL.`,
+      )
+      w.add(
+        'IFCRELASSIGNSTOGROUP',
+        `${encodeStepString(deterministicIfcGuid(`rel:ckt:${cKey}`))},#${ownerHistoryId},$,$,(${members.map((id) => `#${id}`).join(',')}),$,#${cktId}`,
+      )
+    }
   }
 
-  // 10. Furnishings, Countertops, Electronics, Catalog Hero SKUs (IFCFURNISHINGELEMENT)
+  // 10. Furnishings, Countertops, Electronics, Catalog Hero SKUs (IFCFURNITURE)
   if (includeFurnishings) {
     for (const n of allNodes) {
       if (
@@ -1800,9 +2267,15 @@ export function exportSceneToIfc4(
       const place = w.placement(storey.placementId, toIfcPt(n.position), [0, 0, 1], [Math.cos(rotY), Math.sin(rotY), 0])
       const rep = w.extrudedBoxRep(bodyCtxId, sx, sy, sz, [0, 0, 0])
       const frnId = w.add(
-        'IFCFURNISHINGELEMENT',
-        `${encodeStepString(deterministicIfcGuid(`frn:${n.id}`))},#${ownerHistoryId},${encodeStepString(n.name ?? n.id)},$,$,#${place},#${rep},${encodeStepString(n.sku ?? n.id)}`,
+        'IFCFURNITURE',
+        `${encodeStepString(deterministicIfcGuid(`frn:${n.id}`))},#${ownerHistoryId},${encodeStepString(n.name ?? n.id)},$,$,#${place},#${rep},${encodeStepString(n.sku ?? n.id)},.NOTDEFINED.`,
       )
+      const skuOrCat = typeof n.sku === 'string' && n.sku ? n.sku : typeof n.category === 'string' && n.category ? n.category : String(n.type)
+      registerSharedType(`IFCFURNITURETYPE:${skuOrCat}`, 'IFCFURNITURETYPE', skuOrCat, '.NOTDEFINED.', frnId, {
+        isFurniture: true,
+        manufacturer: typeof n.manufacturer === 'string' ? n.manufacturer : undefined,
+        modelLabel: typeof n.sku === 'string' ? n.sku : skuOrCat,
+      })
       w.attachProperties(ownerHistoryId, frnId, 'Pset_PascalFurnishing', String(n.id), {
         PascalId: String(n.id),
         NodeType: String(n.type),
@@ -1817,6 +2290,34 @@ export function exportSceneToIfc4(
       storey.elements.push(frnId)
       stats.furnishings++
     }
+  }
+
+  // Emit shared Ifc*Type definitions + IfcRelDefinesByType (collapsing repeated SKU/device families)
+  for (const [key, bucket] of sharedTypeBuckets.entries()) {
+    if (bucket.members.length === 0) continue
+    const typePsets: number[] = []
+    if (bucket.manufacturer || bucket.modelLabel) {
+      const mfrEntries: Array<{ name: string; ifcType: string; value: string | number | boolean }> = []
+      if (bucket.manufacturer) mfrEntries.push({ name: 'Manufacturer', ifcType: 'IFCLABEL', value: bucket.manufacturer })
+      if (bucket.modelLabel) mfrEntries.push({ name: 'ModelLabel', ifcType: 'IFCLABEL', value: bucket.modelLabel })
+      const mfrPset = w.createTypedPset(ownerHistoryId, 'Pset_ManufacturerTypeInformation', `type:${key}`, mfrEntries)
+      if (mfrPset !== null) typePsets.push(mfrPset)
+    }
+    if (bucket.voltage !== undefined) {
+      const elecPset = w.createTypedPset(ownerHistoryId, 'Pset_ElectricalDeviceCommon', `type:${key}`, [
+        { name: 'RatedVoltage', ifcType: 'IFCELECTRICVOLTAGEMEASURE', value: bucket.voltage },
+      ])
+      if (elecPset !== null) typePsets.push(elecPset)
+    }
+    const psetArg = typePsets.length > 0 ? `(${typePsets.map((id) => `#${id}`).join(',')})` : '$'
+    const typeArgs = bucket.isFurniture
+      ? `${encodeStepString(deterministicIfcGuid(`type:${key}`))},#${ownerHistoryId},${encodeStepString(bucket.typeName)},$,$,${psetArg},$,$,$,.NOTDEFINED.,${bucket.predefinedType}`
+      : `${encodeStepString(deterministicIfcGuid(`type:${key}`))},#${ownerHistoryId},${encodeStepString(bucket.typeName)},$,$,${psetArg},$,$,$,${bucket.predefinedType}`
+    const typeId = w.add(bucket.ifcTypeEntity, typeArgs)
+    w.add(
+      'IFCRELDEFINESBYTYPE',
+      `${encodeStepString(deterministicIfcGuid(`rel:type:${key}`))},#${ownerHistoryId},$,$,(${bucket.members.map((id) => `#${id}`).join(',')}),#${typeId}`,
+    )
   }
 
   // 11. Spatial Containment & Space Aggregation per BuildingStorey
@@ -1925,7 +2426,7 @@ export function exportSceneToIfc4(
 
   stats.entityCount = w.count
   return {
-    ifc: w.render(projectName, author, organization, options.timestampIso),
+    ifc: w.render(projectName, author, organization, options.timestampIso, options.schema ?? 'IFC4'),
     stats,
   }
 }

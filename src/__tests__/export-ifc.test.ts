@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'bun:test'
 import { createBomLine, mergePascalBoms } from '@kruschdev/pascal-mep-kernel/bom'
 import { exportSceneToIfc4 } from '../docs/export-ifc'
+import { importIfc4ToScene } from '../docs/import-ifc'
 import { docsAgentOperations } from '../agent-operations'
 
 describe('exportSceneToIfc4', () => {
@@ -172,5 +173,149 @@ describe('exportSceneToIfc4', () => {
         expect(defined.has(Number(ref[1]))).toBe(true)
       }
     }
+  })
+
+  it('seals v0.3.0 IFC4X3_ADD2, port INVERSE uniqueness, out-of-order panel circuit binding, 120V/240V Ifc*Type separation, and cross-domain MEP round-trip', () => {
+    // Place electrical:device BEFORE electrical:panel in insertion order + tee pipe at interior vertex + 120V vs 240V outlets + dryer/refrigerant cross-domain runs
+    const nodes: Record<string, Record<string, unknown>> = {
+      lvl1: { id: 'lvl1', type: 'level', name: '1F', baseElevation: 0 },
+      dev_120: {
+        id: 'dev_120',
+        type: 'electrical:device',
+        name: '120V Duplex',
+        parentId: 'lvl1',
+        deviceKind: 'receptacle',
+        voltage: 120,
+        circuitNumber: 3,
+        panelId: 'pnl_sub',
+        position: [1, 0.45, 0],
+      },
+      dev_240: {
+        id: 'dev_240',
+        type: 'electrical:device',
+        name: '240V Range Outlet',
+        parentId: 'lvl1',
+        deviceKind: 'receptacle',
+        voltage: 240,
+        circuitNumber: 8,
+        panelId: 'pnl_main',
+        position: [2, 0.45, 0],
+      },
+      pnl_main: {
+        id: 'pnl_main',
+        type: 'electrical:panel',
+        name: 'Main 200A Panel',
+        parentId: 'lvl1',
+        position: [0.2, 1.5, 0],
+        busRatingAmps: 200,
+      },
+      pnl_sub: {
+        id: 'pnl_sub',
+        type: 'electrical:panel',
+        name: 'ADU Subpanel',
+        parentId: 'lvl1',
+        position: [4.2, 1.5, 0],
+        busRatingAmps: 100,
+      },
+      trunk_pipe: {
+        id: 'trunk_pipe',
+        type: 'plumbing:pipe-run',
+        name: 'Cold Trunk',
+        parentId: 'lvl1',
+        system: 'cold-water',
+        nominalSize: '3/4"',
+        path: [
+          [0, 0.5, 0],
+          [2, 0.5, 0],
+          [4, 0.5, 0],
+        ],
+      },
+      tee_branch: {
+        id: 'tee_branch',
+        type: 'plumbing:pipe-run',
+        name: 'Cold Branch Tee at Interior Vertex',
+        parentId: 'lvl1',
+        system: 'cold-water',
+        nominalSize: '1/2"',
+        path: [
+          [2, 0.5, 0],
+          [2, 0.5, 2],
+        ],
+      },
+      dryer_run: {
+        id: 'dryer_run',
+        type: 'plumbing:pipe-run',
+        name: 'Dryer Exhaust',
+        parentId: 'lvl1',
+        system: 'dryer-vent',
+        nominalSize: '4"',
+        path: [
+          [1, 1.2, 1],
+          [1, 1.2, 3],
+        ],
+      },
+      lineset_run: {
+        id: 'lineset_run',
+        type: 'hvac:duct-run',
+        name: 'Mini-Split Refrigerant Lineset',
+        parentId: 'lvl1',
+        system: 'refrigerant-lineset',
+        diameter: 0.75,
+        path: [
+          [3, 2.4, 0],
+          [3, 2.4, 3],
+        ],
+      },
+      water_meter: {
+        id: 'water_meter',
+        type: 'plumbing:equipment',
+        name: 'Municipal Water Meter',
+        equipmentKind: 'water-meter',
+        parentId: 'lvl1',
+        position: [0.5, 0.4, 0.5],
+      },
+    }
+
+    const exported = exportSceneToIfc4(nodes, {
+      projectName: 'IFC4X3 Delta Check',
+      schema: 'IFC4X3_ADD2',
+    })
+    expect(exported.ifc).toContain("FILE_SCHEMA(('IFC4X3_ADD2'));")
+
+    // 1. Every RelatingPort (#aId) and RelatedPort (#bId) in IFCRELCONNECTSPORTS appears at most ONCE (IFC4 IfcPort INVERSE cardinality [0:1])
+    const relatingCounts = new Map<string, number>()
+    const relatedCounts = new Map<string, number>()
+    for (const m of exported.ifc.matchAll(/IFCRELCONNECTSPORTS\([^,]+,#\d+,[^,]*,[^,]*,(#\d+),(#\d+),/g)) {
+      const pRelating = m[1]!
+      const pRelated = m[2]!
+      relatingCounts.set(pRelating, (relatingCounts.get(pRelating) ?? 0) + 1)
+      relatedCounts.set(pRelated, (relatedCounts.get(pRelated) ?? 0) + 1)
+    }
+    expect(relatingCounts.size).toBeGreaterThanOrEqual(1)
+    for (const count of relatingCounts.values()) expect(count).toBe(1)
+    for (const count of relatedCounts.values()) expect(count).toBe(1)
+
+    // 2. Both out-of-order circuits include their respective IFCELECTRICDISTRIBUTIONBOARD + device (2 members each, not 1)
+    const cktAssigns = [...exported.ifc.matchAll(/IFCRELASSIGNSTOGROUP\([^,]+,#\d+,\$,\$,\(([^)]+)\),\$,#(\d+)\);/g)]
+    const cktDefs = new Set(
+      [...exported.ifc.matchAll(/^#(\d+)=IFCDISTRIBUTIONCIRCUIT\(/gm)].map((m) => m[1]!),
+    )
+    const cktMemberLists = cktAssigns
+      .filter((m) => cktDefs.has(m[2]!))
+      .map((m) => m[1]!.split(','))
+    expect(cktMemberLists.length).toBe(2)
+    expect(cktMemberLists[0]!.length).toBe(2)
+    expect(cktMemberLists[1]!.length).toBe(2)
+    expect(cktMemberLists[0]![0]).not.toBe(cktMemberLists[1]![0])
+
+    // 3. 120V and 240V receptacles emit 2 distinct IFCOUTLETTYPE entities
+    const outletTypes = [...exported.ifc.matchAll(/^#\d+=IFCOUTLETTYPE\(/gm)]
+    expect(outletTypes.length).toBe(2)
+
+    // 4. Round-trip import preserves IFC4X3_ADD2 header + dryer_run (`plumbing:pipe-run`) + lineset_run (`hvac:duct-run`)
+    const imported = importIfc4ToScene(exported.ifc)
+    expect(imported.nodes.dryer_run?.type).toBe('plumbing:pipe-run')
+    expect(imported.nodes.lineset_run?.type).toBe('hvac:duct-run')
+    expect(imported.nodes.water_meter?.equipmentKind).toBe('water-meter')
   })
 })

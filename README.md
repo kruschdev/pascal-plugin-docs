@@ -80,4 +80,4 @@ bun run bench:homes  # Stress-test all 12 community homes + emit sample PDF/SVG/
 
 ## License
 
-MIT. Created by Kevin Ruschman ([@kruschdev](https://github.com/kruschdev)).
+MIT. Created by [@kruschdev](https://github.com/kruschdev).
