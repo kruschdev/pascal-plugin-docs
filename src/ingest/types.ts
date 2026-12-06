@@ -15,6 +15,9 @@ export type AffineMatrix3x3 = readonly [
 
 export type SheetKind =
   | 'site-plan'
+  | 'grading-plan'
+  | 'drainage-plan'
+  | 'utility-plan'
   | 'floor-plan'
   | 'roof-plan'
   | 'elevation'
