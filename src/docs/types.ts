@@ -68,6 +68,13 @@ export type CadLayerId =
   | 'C-PROP'
   | 'C-PROP-SETB'
   | 'C-SITE'
+  | 'C-GRAD'
+  | 'C-GRAD-EXST'
+  | 'C-STRM'
+  | 'C-SSWR'
+  | 'C-WATR'
+  | 'C-ELEC'
+  | 'C-GAS'
   | 'S-BEAM'
   | 'S-COLS'
   | 'S-CONN'
@@ -306,6 +313,69 @@ export const CAD_LAYER_SPECS: Readonly<Record<CadLayerId, CadLayerSpec>> = {
     blueprintColor: '#94a3b8',
     aciColor: 8,
     defaultStyle: 'solid',
+  },
+  'C-GRAD': {
+    id: 'C-GRAD',
+    description: 'Proposed Site Grading Contours, Flowlines & Curbs',
+    lineweightMm: 0.3,
+    plotColor: '#334155',
+    blueprintColor: '#cbd5e1',
+    aciColor: 7,
+    defaultStyle: 'solid',
+  },
+  'C-GRAD-EXST': {
+    id: 'C-GRAD-EXST',
+    description: 'Existing Site Grading Contours (Screened)',
+    lineweightMm: 0.15,
+    plotColor: '#94a3b8',
+    blueprintColor: '#64748b',
+    aciColor: 9,
+    defaultStyle: 'dashed',
+  },
+  'C-STRM': {
+    id: 'C-STRM',
+    description: 'Civil Storm Drain Pipes, Catch Basins & Infiltration (SD)',
+    lineweightMm: 0.35,
+    plotColor: '#0284c7',
+    blueprintColor: '#38bdf8',
+    aciColor: 4,
+    defaultStyle: 'solid',
+  },
+  'C-SSWR': {
+    id: 'C-SSWR',
+    description: 'Civil Sanitary Sewer Lines & Manholes (SS)',
+    lineweightMm: 0.3,
+    plotColor: '#15803d',
+    blueprintColor: '#4ade80',
+    aciColor: 3,
+    defaultStyle: 'dashed',
+  },
+  'C-WATR': {
+    id: 'C-WATR',
+    description: 'Civil Domestic, Fire & Reclaimed Water Lines (W/FW/RW)',
+    lineweightMm: 0.3,
+    plotColor: '#1d4ed8',
+    blueprintColor: '#60a5fa',
+    aciColor: 5,
+    defaultStyle: 'solid',
+  },
+  'C-ELEC': {
+    id: 'C-ELEC',
+    description: 'Underground Site Electrical Ductbanks & Conduits (E)',
+    lineweightMm: 0.28,
+    plotColor: '#dc2626',
+    blueprintColor: '#f87171',
+    aciColor: 1,
+    defaultStyle: 'dashed',
+  },
+  'C-GAS': {
+    id: 'C-GAS',
+    description: 'Underground Site Gas Mains & Services (G)',
+    lineweightMm: 0.28,
+    plotColor: '#d97706',
+    blueprintColor: '#fbbf24',
+    aciColor: 2,
+    defaultStyle: 'dashed',
   },
   'S-BEAM': {
     id: 'S-BEAM',

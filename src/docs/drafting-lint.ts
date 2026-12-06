@@ -22,7 +22,11 @@ import {
 } from './types'
 import { PAPER_SIZES } from './units'
 
-export type DraftingFindingCode = 'DOC-TTLB-OVERFLOW' | 'DOC-DRAFT-OVERLAP'
+export type DraftingFindingCode =
+  | 'DOC-TTLB-OVERFLOW'
+  | 'DOC-DRAFT-OVERLAP'
+  | 'DOC-KEYNOTE-ORPHAN'
+  | 'DOC-KEYNOTE-UNUSED'
 
 export type DraftingBoundingBox2D = {
   readonly minX: number
@@ -643,5 +647,87 @@ export function auditDocumentSetDrafting(
     titleOverflowCount,
     overlapCount,
     sheets: sheetAudits,
+  }
+}
+
+export type KeynoteBijectionAudit = {
+  readonly sheetId: string
+  readonly ok: boolean
+  readonly matchedCount: number
+  readonly orphanKeys: readonly string[]
+  readonly unusedKeys: readonly string[]
+  readonly findings: readonly SheetDraftingFinding[]
+}
+
+function normalizeKeynoteList(keys: readonly string[] | undefined): string[] {
+  if (!Array.isArray(keys)) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const raw of keys) {
+    if (typeof raw !== 'string') continue
+    const norm = raw.trim().toUpperCase()
+    if (!norm || seen.has(norm)) continue
+    seen.add(norm)
+    out.push(norm)
+  }
+  return out
+}
+
+/**
+ * Enforces 1:1 bijection between keynote bubbles placed on a plan/detail sheet and entries
+ * defined in the sheet's Construction Notes / Keynote Legend table:
+ * - `DOC-KEYNOTE-ORPHAN` (warning): Bubble appears on the plan with no matching table note.
+ * - `DOC-KEYNOTE-UNUSED` (info): Table note is defined but never referenced on the plan.
+ */
+export function auditKeynoteBijection(
+  sheetId: string,
+  planKeynotes: readonly string[],
+  tableKeynotes: readonly string[],
+): KeynoteBijectionAudit {
+  const safeSheetId = typeof sheetId === 'string' && sheetId.trim() ? sheetId.trim() : 'SHEET'
+  const planList = normalizeKeynoteList(planKeynotes)
+  const tableList = normalizeKeynoteList(tableKeynotes)
+  const planSet = new Set(planList)
+  const tableSet = new Set(tableList)
+
+  const orphanKeys = planList.filter((k) => !tableSet.has(k))
+  const unusedKeys = tableList.filter((k) => !planSet.has(k))
+  const matchedCount = planList.length - orphanKeys.length
+
+  const findings: SheetDraftingFinding[] = []
+  const zeroBounds: DraftingBoundingBox2D = { minX: 0, minY: 0, maxX: 0, maxY: 0 }
+
+  for (const key of orphanKeys) {
+    findings.push({
+      id: `${safeSheetId}-keynote-orphan-${key}`,
+      sheetId: safeSheetId,
+      code: 'DOC-KEYNOTE-ORPHAN',
+      severity: 'warning',
+      layer: 'A-ANNO-NOTE',
+      message: `Plan keynote bubble "${key}" has no matching entry in the Construction Notes table.`,
+      boundsMm: zeroBounds,
+      recommendation: `Add keynote "${key}" to the sheet Construction Notes table or remove the orphaned callout bubble.`,
+    })
+  }
+  for (const key of unusedKeys) {
+    findings.push({
+      id: `${safeSheetId}-keynote-unused-${key}`,
+      sheetId: safeSheetId,
+      code: 'DOC-KEYNOTE-UNUSED',
+      severity: 'info',
+      layer: 'A-ANNO-NOTE',
+      message: `Construction Note "${key}" is listed in the sheet table but never referenced by a plan bubble.`,
+      boundsMm: zeroBounds,
+      recommendation: `Place a matching "${key}" keynote bubble on the plan or prune unused Construction Note "${key}".`,
+    })
+  }
+
+  return {
+    sheetId: safeSheetId,
+    ok: orphanKeys.length === 0 && unusedKeys.length === 0,
+    matchedCount,
+    orphanKeys,
+    unusedKeys,
+    findings,
   }
 }

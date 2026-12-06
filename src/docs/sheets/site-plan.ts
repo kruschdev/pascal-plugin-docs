@@ -20,13 +20,15 @@ import {
   drawViewportTitle,
   truncateText,
 } from '../titleblock'
-import type {
-  ExtractedBuildingModel,
-  ExtractedLevel,
-  ExtractedSiteModel,
-  SheetDocument,
-  SheetPrimitive,
-  Vec2,
+import {
+  CAD_LAYER_SPECS,
+  type CadLayerId,
+  type ExtractedBuildingModel,
+  type ExtractedLevel,
+  type ExtractedSiteModel,
+  type SheetDocument,
+  type SheetPrimitive,
+  type Vec2,
 } from '../types'
 import { formatArea, formatDimension, formatElevation, resolveViewportScale } from '../units'
 
@@ -759,4 +761,171 @@ export function buildSitePlanSheet(params: {
       ? ['Synthetic parcel boundary shown; attach a verified site parcel polygon for legal survey accuracy.']
       : [],
   }
+}
+
+export type CivilUtilityTradeCode = 'SD' | 'SS' | 'W' | 'FW' | 'E' | 'G' | 'RW' | 'IRR'
+
+export const CIVIL_UTILITY_LAYER_MAP: Readonly<Record<CivilUtilityTradeCode, CadLayerId>> = {
+  SD: 'C-STRM',
+  SS: 'C-SSWR',
+  W: 'C-WATR',
+  FW: 'C-WATR',
+  RW: 'C-WATR',
+  IRR: 'C-WATR',
+  E: 'C-ELEC',
+  G: 'C-GAS',
+}
+
+export type InlineUtilityLineOptions = {
+  readonly trade: CivilUtilityTradeCode
+  /** Ordered 2D sheet points in millimeters (`[xMm, yMm]`). */
+  readonly pointsMm: readonly Vec2[]
+  /** `existing` renders screened/dashed; `proposed` (default) renders bold solid. */
+  readonly status?: 'proposed' | 'existing'
+  /** Optional custom inline label (defaults to `trade`, or `(${trade})` when `existing`). */
+  readonly label?: string
+  /** Target spacing between repeated inline labels in sheet mm (default `28`). */
+  readonly labelIntervalMm?: number
+  /** Inline label height in sheet mm (default `2.0`). */
+  readonly fontSizeMm?: number
+  /** Optional CAD layer override (defaults to `CIVIL_UTILITY_LAYER_MAP[trade]`). */
+  readonly layer?: CadLayerId
+}
+
+/**
+ * Emits a civil engineering inline-labeled utility line (`---SD---`, `---SS---`, `---E---`, `---W---`)
+ * into `primitives` in sheet mm coordinates. Breaks each segment cleanly around upright rotated
+ * trade labels so dense multi-utility plans stay legible across SVG, PDF 1.4, and DXF R12.
+ */
+export function emitInlineLabeledUtilityLine(
+  primitives: SheetPrimitive[],
+  options: InlineUtilityLineOptions,
+): number {
+  if (!Array.isArray(primitives) || !options || !Array.isArray(options.pointsMm) || options.pointsMm.length < 2) {
+    return 0
+  }
+  const safeTrade =
+    typeof options.trade === 'string' && options.trade.trim() ? options.trade.trim() : 'UTIL'
+  const layer: CadLayerId =
+    typeof options.layer === 'string' && Object.hasOwn(CAD_LAYER_SPECS, options.layer)
+      ? (options.layer as CadLayerId)
+      : Object.hasOwn(CIVIL_UTILITY_LAYER_MAP, safeTrade)
+        ? CIVIL_UTILITY_LAYER_MAP[safeTrade as CivilUtilityTradeCode]
+        : 'C-SITE'
+  const isExisting = options.status === 'existing'
+  const rawLabel =
+    typeof options.label === 'string' && options.label.trim()
+      ? options.label.trim()
+      : isExisting
+        ? `(${safeTrade})`
+        : safeTrade
+  const fontSizeMm =
+    typeof options.fontSizeMm === 'number' && Number.isFinite(options.fontSizeMm)
+      ? Math.max(1.2, Math.min(6, options.fontSizeMm))
+      : 2.0
+  const intervalMm =
+    typeof options.labelIntervalMm === 'number' && Number.isFinite(options.labelIntervalMm)
+      ? Math.max(8, Math.min(200, options.labelIntervalMm))
+      : 28
+  const gapHalfMm = (rawLabel.length * fontSizeMm * 0.62 + 2.4) / 2
+  const lineStyle = isExisting ? 'dashed' : 'solid'
+  const strokeWidthMm = isExisting ? 0.18 : 0.34
+  const opacity = isExisting ? 0.68 : 1
+
+  let emitted = 0
+  for (let i = 0; i < options.pointsMm.length - 1; i += 1) {
+    const a = options.pointsMm[i]
+    const b = options.pointsMm[i + 1]
+    if (!Array.isArray(a) || !Array.isArray(b)) continue
+    const x1 = a[0]
+    const y1 = a[1]
+    const x2 = b[0]
+    const y2 = b[1]
+    if (!Number.isFinite(x1) || !Number.isFinite(y1) || !Number.isFinite(x2) || !Number.isFinite(y2)) continue
+
+    const dx = x2 - x1
+    const dy = y2 - y1
+    const len = Math.hypot(dx, dy)
+    if (len < 1e-4) continue
+
+    const ux = dx / len
+    const uy = dy / len
+
+    // Visual CCW angle in sheet Y-down coordinates, kept strictly upright in (-90, 90]
+    let rotDeg = (Math.atan2(-dy, dx) * 180) / Math.PI
+    if (rotDeg > 90) rotDeg -= 180
+    if (rotDeg <= -90) rotDeg += 180
+
+    const minLabelSpan = gapHalfMm * 2 + 4
+    if (len < minLabelSpan) {
+      primitives.push({
+        kind: 'line',
+        layer,
+        x1,
+        y1,
+        x2,
+        y2,
+        strokeWidthMm,
+        lineStyle,
+        ...(isExisting ? { opacity } : {}),
+      })
+      emitted += 1
+      continue
+    }
+
+    const maxFittingLabels = Math.max(1, Math.floor(len / minLabelSpan) - 1)
+    const labelCount = Math.max(1, Math.min(Math.floor(len / intervalMm), maxFittingLabels))
+    const step = len / (labelCount + 1)
+    let cursor = 0
+
+    for (let k = 1; k <= labelCount; k += 1) {
+      const center = k * step
+      const segEnd = Math.max(cursor, center - gapHalfMm)
+      if (segEnd - cursor > 0.25) {
+        primitives.push({
+          kind: 'line',
+          layer,
+          x1: x1 + ux * cursor,
+          y1: y1 + uy * cursor,
+          x2: x1 + ux * segEnd,
+          y2: y1 + uy * segEnd,
+          strokeWidthMm,
+          lineStyle,
+          ...(isExisting ? { opacity } : {}),
+        })
+        emitted += 1
+      }
+      primitives.push({
+        kind: 'text',
+        layer,
+        x: x1 + ux * center,
+        y: y1 + uy * center,
+        text: rawLabel,
+        fontSizeMm,
+        align: 'center',
+        baseline: 'middle',
+        rotationDeg: Math.round(rotDeg * 100) / 100 || 0,
+        fontWeight: isExisting ? 'normal' : 'bold',
+        ...(isExisting ? { opacity } : {}),
+      })
+      emitted += 1
+      cursor = Math.min(len, center + gapHalfMm)
+    }
+
+    if (len - cursor > 0.25) {
+      primitives.push({
+        kind: 'line',
+        layer,
+        x1: x1 + ux * cursor,
+        y1: y1 + uy * cursor,
+        x2,
+        y2,
+        strokeWidthMm,
+        lineStyle,
+        ...(isExisting ? { opacity } : {}),
+      })
+      emitted += 1
+    }
+  }
+  return emitted
 }
