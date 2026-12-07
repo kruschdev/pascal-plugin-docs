@@ -3675,6 +3675,78 @@ export function importIfc4ToScene(ifcText: string, options: IfcImportOptions = {
     }
   }
 
+  // Reconstruct IFCFOOTING (`Pset_PascalFoundation`) onto the matching storey's `structural:assembly`
+  const footingIds = parsed.byType.get('IFCFOOTING') ?? []
+  if (footingIds.length > 0) {
+    let fdnSystem: string | undefined
+    const parsedCfg: Record<string, unknown> = {}
+    const parsedDesign: Record<string, unknown> = {}
+    let targetStoreyId: string | null = null
+    for (const ftId of footingIds) {
+      const fdnPset = ex.getPset(ftId, 'Pset_PascalFoundation')
+      if (!fdnPset) continue
+      targetStoreyId = resolveStoreyCtx(ftId).pascalLevelId
+      if (typeof fdnPset.FoundationSystem === 'string' && fdnPset.FoundationSystem) {
+        fdnSystem = fdnPset.FoundationSystem
+      }
+      if (typeof fdnPset.ConcretePsi === 'number') parsedCfg.concretePsi = fdnPset.ConcretePsi
+      if (typeof fdnPset.ThickenedEdgeDepthIn === 'number') parsedCfg.thickenedEdgeDepthIn = fdnPset.ThickenedEdgeDepthIn
+      if (typeof fdnPset.ThickenedEdgeWidthIn === 'number') parsedCfg.thickenedEdgeWidthIn = fdnPset.ThickenedEdgeWidthIn
+      if (typeof fdnPset.SlabThicknessIn === 'number') parsedCfg.slabThicknessIn = fdnPset.SlabThicknessIn
+      if (typeof fdnPset.FootingWidthIn === 'number') parsedCfg.footingWidthIn = fdnPset.FootingWidthIn
+      if (typeof fdnPset.StemWallHeightIn === 'number') parsedCfg.stemWallHeightIn = fdnPset.StemWallHeightIn
+      if (typeof fdnPset.WallMaterial === 'string') parsedCfg.wallMaterial = fdnPset.WallMaterial
+      if (typeof fdnPset.FrostProtectedShallow === 'boolean') parsedCfg.frostProtectedShallow = fdnPset.FrostProtectedShallow
+      if (typeof fdnPset.HasVaporRetarder === 'boolean') parsedCfg.hasVaporRetarder = fdnPset.HasVaporRetarder
+      if (typeof fdnPset.FrostDepthIn === 'number') parsedDesign.frostDepthIn = fdnPset.FrostDepthIn
+      if (typeof fdnPset.SoilBearingPsf === 'number') parsedDesign.soilBearingPsf = fdnPset.SoilBearingPsf
+      if (typeof fdnPset.SeismicCategory === 'string') parsedDesign.seismicCategory = fdnPset.SeismicCategory
+      break
+    }
+    if (fdnSystem) {
+      const existingAsm = (Object.values(nodes).find(
+        (n) => n.type === 'structural:assembly' && (!targetStoreyId || n.parentId === targetStoreyId),
+      ) ?? Object.values(nodes).find((n) => n.type === 'structural:assembly')) as
+        | Record<string, unknown>
+        | undefined
+      const hasCfg = Object.keys(parsedCfg).length > 0
+      const hasDesign = Object.keys(parsedDesign).length > 0
+      if (existingAsm) {
+        existingAsm.foundationSystem = fdnSystem
+        if (hasCfg) {
+          existingAsm.foundationConfig = {
+            ...((existingAsm.foundationConfig as Record<string, unknown> | undefined) ?? {}),
+            ...parsedCfg,
+          }
+        }
+        if (hasDesign) {
+          existingAsm.designParams = {
+            ...((existingAsm.designParams as Record<string, unknown> | undefined) ?? {}),
+            ...parsedDesign,
+          }
+        }
+      } else if (targetStoreyId) {
+        const asmId = nextId('strasm', 'strasm_ifc_fdn')
+        registerNode(
+          {
+            object: 'node',
+            id: asmId,
+            type: 'structural:assembly',
+            name: `Foundation Assembly (${fdnSystem})`,
+            parentId: targetStoreyId,
+            visible: true,
+            assemblyKind: 'foundation-system',
+            foundationSystem: fdnSystem,
+            ...(hasCfg ? { foundationConfig: parsedCfg } : {}),
+            ...(hasDesign ? { designParams: parsedDesign } : {}),
+            metadata: { ifcFootingCount: footingIds.length },
+          },
+          targetStoreyId,
+        )
+      }
+    }
+  }
+
   stats.nodeCount = entries.length
 
   return {

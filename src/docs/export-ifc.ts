@@ -1015,20 +1015,73 @@ export function exportSceneToIfc4(
       })
       stats.slabs++
 
-      // If this is a raised 1F floor slab above site grade, emit the perimeter concrete foundation stem wall (IFCFOOTING)
+      // Emit perimeter concrete foundation (IFCFOOTING) only on the lowest indoor slabbed storey (never duplicate above basements or on upper floors)
       const siteGradeZ = getSiteGradeZ(storey)
+      const indoorSlabStoreyElevs = Object.values(nodes)
+        .filter((cand) => {
+          if (!cand || cand.type !== 'slab' || cand.visible === false || !Array.isArray(cand.polygon) || cand.polygon.length < 3) return false
+          const cm = (cand.metadata ?? {}) as Record<string, unknown>
+          return cm.isOutdoor !== true && !/porch|walkway|patio|yard|site|lot/i.test(String(cand.name ?? ''))
+        })
+        .map((cand) => getStoreyForNode(cand).elevation)
+      const lowestSlabStoreyElev = indoorSlabStoreyElevs.length > 0 ? Math.min(...indoorSlabStoreyElevs) : storey.elevation
+      const isLowestSlabbedStorey = storey.elevation <= lowestSlabStoreyElev + 0.05
+      const explicitFdnAsm = isLowestSlabbedStorey
+        ? (Object.values(nodes).find(
+            (cand) =>
+              cand &&
+              cand.type === 'structural:assembly' &&
+              cand.visible !== false &&
+              getStoreyForNode(cand) === storey &&
+              ((typeof cand.foundationSystem === 'string' && cand.foundationSystem !== 'auto') ||
+                (cand.foundationConfig !== undefined &&
+                  cand.foundationConfig !== null &&
+                  typeof cand.foundationConfig === 'object')),
+          ) as Record<string, unknown> | undefined)
+        : undefined
+      const fdnSystemName =
+        typeof explicitFdnAsm?.foundationSystem === 'string' && explicitFdnAsm.foundationSystem !== 'auto'
+          ? explicitFdnAsm.foundationSystem
+          : explicitFdnAsm?.floorSystem === 'slab-on-grade'
+            ? 'monolithic-slab'
+            : 'stem-wall-crawlspace'
+      const fdnCfg = (explicitFdnAsm?.foundationConfig as Record<string, unknown> | undefined) ?? {}
+      const fdnDesign = (explicitFdnAsm?.designParams as Record<string, unknown> | undefined) ?? {}
+      const fdnFrostIn = typeof fdnDesign.frostDepthIn === 'number' ? fdnDesign.frostDepthIn : 36
+      const fdnFpsf = fdnCfg.frostProtectedShallow === true
       if (
         includeStructural &&
-        storey.elevation <= 0.5 &&
+        isLowestSlabbedStorey &&
         elev >= -0.02 &&
-        siteGradeZ < -0.15 &&
+        ((storey.elevation <= 0.5 && siteGradeZ < -0.15) || explicitFdnAsm !== undefined) &&
         meta.isOutdoor !== true &&
         !/porch|walkway|patio|yard|site|lot/i.test(String(n.name ?? ''))
       ) {
-        const stemH = elev - thick - siteGradeZ
+        const defaultMonolithicDepthIn = fdnFpsf ? 12 : Math.max(12, Math.min(fdnFrostIn, 48))
+        const defaultCrawlStemIn = Math.max(24, fdnFrostIn)
+        const stemH =
+          siteGradeZ < -0.15
+            ? elev - thick - siteGradeZ
+            : fdnSystemName === 'monolithic-slab'
+              ? (typeof fdnCfg.thickenedEdgeDepthIn === 'number' && fdnCfg.thickenedEdgeDepthIn > 0
+                  ? fdnCfg.thickenedEdgeDepthIn
+                  : defaultMonolithicDepthIn) * 0.0254
+              : (typeof fdnCfg.stemWallHeightIn === 'number' && fdnCfg.stemWallHeightIn > 0
+                  ? fdnCfg.stemWallHeightIn
+                  : fdnSystemName === 'basement'
+                    ? 96
+                    : defaultCrawlStemIn) * 0.0254
+        const fdnBaseZ = siteGradeZ < -0.15 ? siteGradeZ : elev - thick - stemH
         if (stemH > 0.1) {
           const ifcPts = rawPoly.map(toIfc2D)
-          const stemThick = 0.203 // 8" concrete stem wall
+          const stemThick =
+            fdnSystemName === 'monolithic-slab'
+              ? typeof fdnCfg.thickenedEdgeWidthIn === 'number' && fdnCfg.thickenedEdgeWidthIn > 0
+                ? fdnCfg.thickenedEdgeWidthIn * 0.0254
+                : 0.305
+              : typeof fdnCfg.footingWidthIn === 'number' && fdnCfg.footingWidthIn > 0
+                ? fdnCfg.footingWidthIn * 0.0254
+                : 0.203 // 8" concrete stem wall
           for (let ei = 0; ei < ifcPts.length; ei++) {
             const pA = ifcPts[ei]!
             const pB = ifcPts[(ei + 1) % ifcPts.length]!
@@ -1036,16 +1089,33 @@ export function exportSceneToIfc4(
             const sdy = pB[1] - pA[1]
             const sLen = Math.hypot(sdx, sdy)
             if (sLen < 0.2) continue
-            const sPlace = w.placement(storey.placementId, [pA[0], pA[1], siteGradeZ], [0, 0, 1], [sdx / sLen, sdy / sLen, 0])
+            const sPlace = w.placement(storey.placementId, [pA[0], pA[1], fdnBaseZ], [0, 0, 1], [sdx / sLen, sdy / sLen, 0])
             const sRep = w.extrudedBoxRep(bodyCtxId, sLen, stemThick, stemH, [sLen / 2, 0, 0])
             const ftId = w.add(
               'IFCFOOTING',
-              `${encodeStepString(deterministicIfcGuid(`stem:${n.id}:${ei}`))},#${ownerHistoryId},${encodeStepString(`Concrete Perimeter Stem Wall #${ei + 1}`)},$,$,#${sPlace},#${sRep},$,.STRIP_FOOTING.`,
+              `${encodeStepString(deterministicIfcGuid(`stem:${n.id}:${ei}`))},#${ownerHistoryId},${encodeStepString(`Concrete Perimeter ${fdnSystemName === 'monolithic-slab' ? 'Thickened Edge' : 'Stem Wall'} #${ei + 1}`)},$,$,#${sPlace},#${sRep},$,.STRIP_FOOTING.`,
             )
             w.attachProperties(ownerHistoryId, ftId, 'Pset_PascalMeta', `stem:${n.id}:${ei}`, {
               Generated: true,
               SourceSlabId: String(n.id),
             })
+            if (explicitFdnAsm) {
+              w.attachProperties(ownerHistoryId, ftId, 'Pset_PascalFoundation', `fdn:${n.id}:${ei}`, {
+                FoundationSystem: fdnSystemName,
+                ConcretePsi: typeof fdnCfg.concretePsi === 'number' ? fdnCfg.concretePsi : 3000,
+                FrostDepthIn: fdnFrostIn,
+                SoilBearingPsf: typeof fdnDesign.soilBearingPsf === 'number' ? fdnDesign.soilBearingPsf : 1500,
+                ...(typeof fdnDesign.seismicCategory === 'string' ? { SeismicCategory: fdnDesign.seismicCategory } : {}),
+                ...(typeof fdnCfg.thickenedEdgeDepthIn === 'number' ? { ThickenedEdgeDepthIn: fdnCfg.thickenedEdgeDepthIn } : {}),
+                ...(typeof fdnCfg.thickenedEdgeWidthIn === 'number' ? { ThickenedEdgeWidthIn: fdnCfg.thickenedEdgeWidthIn } : {}),
+                ...(typeof fdnCfg.slabThicknessIn === 'number' ? { SlabThicknessIn: fdnCfg.slabThicknessIn } : {}),
+                ...(typeof fdnCfg.footingWidthIn === 'number' ? { FootingWidthIn: fdnCfg.footingWidthIn } : {}),
+                ...(typeof fdnCfg.stemWallHeightIn === 'number' ? { StemWallHeightIn: fdnCfg.stemWallHeightIn } : {}),
+                ...(typeof fdnCfg.wallMaterial === 'string' ? { WallMaterial: fdnCfg.wallMaterial } : {}),
+                ...(typeof fdnCfg.frostProtectedShallow === 'boolean' ? { FrostProtectedShallow: fdnCfg.frostProtectedShallow } : {}),
+                ...(typeof fdnCfg.hasVaporRetarder === 'boolean' ? { HasVaporRetarder: fdnCfg.hasVaporRetarder } : {}),
+              })
+            }
             storey.elements.push(ftId)
             stats.structuralMembers++
           }

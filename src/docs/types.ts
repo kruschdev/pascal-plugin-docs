@@ -79,6 +79,7 @@ export type CadLayerId =
   | 'S-COLS'
   | 'S-CONN'
   | 'S-FIRE'
+  | 'S-FNDN'
   | 'M-DUCT-SUPP'
   | 'M-DUCT-RETN'
   | 'M-EQPM'
@@ -413,6 +414,15 @@ export const CAD_LAYER_SPECS: Readonly<Record<CadLayerId, CadLayerSpec>> = {
     aciColor: 1,
     defaultStyle: 'dashed',
   },
+  'S-FNDN': {
+    id: 'S-FNDN',
+    description: 'Structural Foundations, Continuous Footings & Stem Walls',
+    lineweightMm: 0.35,
+    plotColor: '#334155',
+    blueprintColor: '#94a3b8',
+    aciColor: 8,
+    defaultStyle: 'dashed',
+  },
   'M-DUCT-SUPP': {
     id: 'M-DUCT-SUPP',
     description: 'HVAC Supply Ductwork & Diffusers',
@@ -648,6 +658,7 @@ export type SheetVisibilityFlags = {
   readonly sections: boolean
   readonly schedules: boolean
   readonly interiorElevations: boolean
+  readonly foundationPlan: boolean
   readonly structural: boolean
   readonly mechanical: boolean
   readonly plumbing: boolean
@@ -692,6 +703,7 @@ export const DEFAULT_SHEET_VISIBILITY: SheetVisibilityFlags = {
   sections: true,
   schedules: true,
   interiorElevations: true,
+  foundationPlan: true,
   structural: true,
   mechanical: true,
   plumbing: true,
@@ -1024,6 +1036,12 @@ export type ExtractedStructuralAssembly = {
   readonly studSpacing: string
   readonly floorSystem: string
   readonly joistDepthIn: number
+  readonly foundationSystem?: string
+  readonly hasExplicitFoundation?: boolean
+  readonly frostDepthIn?: number
+  readonly soilBearingPsf?: number
+  readonly seismicCategory?: string
+  readonly foundationConfig?: Readonly<Record<string, unknown>>
 }
 
 export type ExtractedHvacDuct = {

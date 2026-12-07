@@ -518,6 +518,7 @@ export function resolveDocumentConfig(
     ...(typeof rawSheets.interiorElevations === 'boolean'
       ? { interiorElevations: rawSheets.interiorElevations }
       : {}),
+    ...(typeof rawSheets.foundationPlan === 'boolean' ? { foundationPlan: rawSheets.foundationPlan } : {}),
     ...(typeof rawSheets.structural === 'boolean' ? { structural: rawSheets.structural } : {}),
     ...(typeof rawSheets.mechanical === 'boolean' ? { mechanical: rawSheets.mechanical } : {}),
     ...(typeof rawSheets.plumbing === 'boolean' ? { plumbing: rawSheets.plumbing } : {}),
@@ -758,6 +759,30 @@ function extractTradeData(nodes: Readonly<Record<string, SceneNodeLike>>): {
   let studSpacing = '16" OC'
   let floorSystem = 'tji-ijoist'
   let joistDepthIn = 11.875
+  let foundationSystem = 'auto'
+  let hasExplicitFoundation = false
+  let frostDepthIn = 36
+  let soilBearingPsf = 1500
+  let seismicCategory = 'C'
+  let foundationConfig: Readonly<Record<string, unknown>> | undefined
+  let foundationAsmElev = Infinity
+
+  // Pre-compute lowest walled level elevation so upper-story assemblies never hijack S1.00 foundation extraction
+  const walledLevelIds = new Set<string>()
+  for (const raw of Object.values(nodes)) {
+    if (raw && raw.type === 'wall' && raw.visible !== false) {
+      const lid = resolveNodeLevelId(nodes, raw)
+      if (lid) walledLevelIds.add(lid)
+    }
+  }
+  let lowestWalledElev = Infinity
+  for (const lid of walledLevelIds) {
+    const ln = nodes[lid] as AnyRecord | undefined
+    if (ln) {
+      const e = num(ln.elevation, num(ln.level, 0))
+      if (e < lowestWalledElev) lowestWalledElev = e
+    }
+  }
 
   for (const raw of Object.values(nodes)) {
     if (!raw || typeof raw !== 'object' || raw.visible === false) continue
@@ -772,9 +797,39 @@ function extractTradeData(nodes: Readonly<Record<string, SceneNodeLike>>): {
         studSize = str(n.studSize, studSize)
         const sp = num(n.studSpacingIn, 16)
         if (sp > 0) studSpacing = `${sp}" OC`
-        floorSystem = str(n.floorSystem, floorSystem)
         const jd = num(n.joistDepthIn, joistDepthIn)
         if (jd > 0) joistDepthIn = jd
+        const lvlNode = levelId ? (nodes[levelId] as AnyRecord | undefined) : undefined
+        const asmElev = lvlNode ? num(lvlNode.elevation, num(lvlNode.level, 0)) : 0
+        const rawFdnSys = str(n.foundationSystem, '')
+        const asmHasExplicitFdn =
+          (rawFdnSys.length > 0 && rawFdnSys !== 'auto') ||
+          (n.foundationConfig !== undefined &&
+            n.foundationConfig !== null &&
+            typeof n.foundationConfig === 'object' &&
+            !Array.isArray(n.foundationConfig))
+        // Anchor foundation & ground-level floorSystem strictly to the lowest walled level (never let 2F hijack S1.00)
+        const isGroundOrLowest = !Number.isFinite(lowestWalledElev) || asmElev <= lowestWalledElev + 0.05
+        const shouldTakeFoundation =
+          isGroundOrLowest &&
+          ((asmHasExplicitFdn && !hasExplicitFoundation) ||
+            (asmHasExplicitFdn === hasExplicitFoundation && asmElev <= foundationAsmElev))
+        if (shouldTakeFoundation) {
+          foundationAsmElev = asmElev
+          floorSystem = str(n.floorSystem, 'tji-ijoist')
+          foundationSystem = rawFdnSys || 'auto'
+          foundationConfig =
+            n.foundationConfig &&
+            typeof n.foundationConfig === 'object' &&
+            !Array.isArray(n.foundationConfig)
+              ? (n.foundationConfig as Readonly<Record<string, unknown>>)
+              : undefined
+          hasExplicitFoundation = asmHasExplicitFdn
+          const dp = n.designParams as AnyRecord | undefined
+          frostDepthIn = dp && typeof dp === 'object' ? num(dp.frostDepthIn, 36) : 36
+          soilBearingPsf = dp && typeof dp === 'object' ? num(dp.soilBearingPsf, 1500) : 1500
+          seismicCategory = dp && typeof dp === 'object' ? str(dp.seismicCategory, 'C') : 'C'
+        }
       } else if (type === 'structural:beam') {
         const rawStart = readVec2(n.start)
         const rawEnd = readVec2(n.end)
@@ -1251,7 +1306,18 @@ function extractTradeData(nodes: Readonly<Record<string, SceneNodeLike>>): {
     envelope = { ...envelope, studSize, studSpacing }
   }
   const structuralAssembly: ExtractedStructuralAssembly | null = hasStructuralAssembly
-    ? { studSize, studSpacing, floorSystem, joistDepthIn }
+    ? {
+        studSize,
+        studSpacing,
+        floorSystem,
+        joistDepthIn,
+        foundationSystem,
+        hasExplicitFoundation,
+        frostDepthIn,
+        soilBearingPsf,
+        seismicCategory,
+        ...(foundationConfig ? { foundationConfig } : {}),
+      }
     : null
 
   return {

@@ -21,6 +21,7 @@ import {
 } from './sheets/disciplines'
 import { buildElevationSheets } from './sheets/elevations'
 import { buildFloorplanSheet } from './sheets/floorplan'
+import { buildFoundationPlanSheet } from './sheets/foundation-plan'
 import { buildInteriorElevationSheets } from './sheets/interior-elevations'
 import { buildReflectedCeilingPlanSheet } from './sheets/rcp'
 import { buildRoofPlanSheet } from './sheets/roof-plan'
@@ -213,6 +214,26 @@ export function compileDocumentSet(
         startIndexPos: 2 + draftNonCover.length,
         sheetCount: 99,
         includeEmptyWetRooms: explicitInteriorElevOverride,
+      }),
+    )
+  }
+
+  const explicitFoundationPlanOverride = !isSuppressingFullSpread && sheetOv?.foundationPlan === true
+  const hasExplicitFoundation = model.trades.structural.assembly?.hasExplicitFoundation === true
+  const groundLevelForFdn = model.levels.find((l) => l.walls.length > 0) ?? model.levels[0]
+  if (
+    flags.foundationPlan !== false &&
+    groundLevelForFdn &&
+    groundLevelForFdn.walls.length > 0 &&
+    (hasExplicitFoundation || explicitFoundationPlanOverride)
+  ) {
+    draftNonCover.push(
+      buildFoundationPlanSheet({
+        model,
+        level: groundLevelForFdn,
+        sheetId: 'S1.00',
+        sheetIndexPos: 2 + draftNonCover.length,
+        sheetCount: 99,
       }),
     )
   }

@@ -241,7 +241,7 @@ function inferCircuitDefaultsFromGauge(wireGauge: string): { readonly poles: num
   return { poles: 1, amps: 20 }
 }
 
-function buildDisciplinePlanLayout(params: {
+export function buildDisciplinePlanLayout(params: {
   readonly model: ExtractedBuildingModel
   readonly level: ExtractedLevel
   readonly sheetId: string
