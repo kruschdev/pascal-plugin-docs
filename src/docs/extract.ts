@@ -518,6 +518,7 @@ export function resolveDocumentConfig(
     ...(typeof rawSheets.interiorElevations === 'boolean'
       ? { interiorElevations: rawSheets.interiorElevations }
       : {}),
+    ...(typeof rawSheets.paintMap === 'boolean' ? { paintMap: rawSheets.paintMap } : {}),
     ...(typeof rawSheets.foundationPlan === 'boolean' ? { foundationPlan: rawSheets.foundationPlan } : {}),
     ...(typeof rawSheets.structural === 'boolean' ? { structural: rawSheets.structural } : {}),
     ...(typeof rawSheets.mechanical === 'boolean' ? { mechanical: rawSheets.mechanical } : {}),

@@ -78,6 +78,7 @@ export const docsAgentTools: PluginAgentTools = {
         reflectedCeilingPlans: z.boolean().optional(),
         roofPlan: z.boolean().optional(),
         interiorElevations: z.boolean().optional(),
+        paintMap: z.boolean().optional(),
         autoPlaceSectionCut: z.boolean().optional().default(true),
       },
       annotations: {

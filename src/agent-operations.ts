@@ -113,6 +113,7 @@ export const docsAgentOperations = {
       reflectedCeilingPlans?: boolean
       roofPlan?: boolean
       interiorElevations?: boolean
+      paintMap?: boolean
       autoPlaceSectionCut?: boolean
     },
     ctx: AgentContext,
@@ -153,7 +154,8 @@ export const docsAgentOperations = {
       ...(typeof input.sitePlan === 'boolean' ||
       typeof input.reflectedCeilingPlans === 'boolean' ||
       typeof input.roofPlan === 'boolean' ||
-      typeof input.interiorElevations === 'boolean'
+      typeof input.interiorElevations === 'boolean' ||
+      typeof input.paintMap === 'boolean'
         ? {
             sheets: {
               ...baseConfig.sheets,
@@ -165,6 +167,7 @@ export const docsAgentOperations = {
               ...(typeof input.interiorElevations === 'boolean'
                 ? { interiorElevations: input.interiorElevations }
                 : {}),
+              ...(typeof input.paintMap === 'boolean' ? { paintMap: input.paintMap } : {}),
             },
           }
         : {}),

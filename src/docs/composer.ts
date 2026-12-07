@@ -23,6 +23,7 @@ import { buildElevationSheets } from './sheets/elevations'
 import { buildFloorplanSheet } from './sheets/floorplan'
 import { buildFoundationPlanSheet } from './sheets/foundation-plan'
 import { buildInteriorElevationSheets } from './sheets/interior-elevations'
+import { buildPaintMapSheet } from './sheets/paint-map'
 import { buildReflectedCeilingPlanSheet } from './sheets/rcp'
 import { buildRoofPlanSheet } from './sheets/roof-plan'
 import { buildSchedulesSheet } from './sheets/schedules-sheet'
@@ -46,15 +47,18 @@ type MemoEntry = {
 const COMPILE_MEMO = new WeakMap<Readonly<Record<string, SceneNodeLike>>, Map<string, MemoEntry>>()
 const MAX_OVERRIDES_PER_SCENE = 16
 
-function stableSerialize(val: unknown): string {
+function stableSerialize(val: unknown, seen: WeakSet<object> = new WeakSet()): string {
+  if (typeof val === 'bigint') return `${val}n`
   if (typeof val === 'number' && !Number.isFinite(val)) return String(val)
   if (typeof val === 'symbol' || typeof val === 'function') return String(val)
   if (val === null || typeof val !== 'object') return JSON.stringify(val)
-  if (Array.isArray(val)) return `[${val.map(stableSerialize).join(',')}]`
+  if (seen.has(val)) return '"[Circular]"'
+  seen.add(val)
+  if (Array.isArray(val)) return `[${val.map((item) => stableSerialize(item, seen)).join(',')}]`
   return `{${Object.entries(val as Record<string, unknown>)
     .filter(([, v]) => v !== undefined)
     .sort(([a], [b]) => a.localeCompare(b))
-    .map(([k, v]) => `${JSON.stringify(k)}:${stableSerialize(v)}`)
+    .map(([k, v]) => `${JSON.stringify(k)}:${stableSerialize(v, seen)}`)
     .join(',')}}`
 }
 
@@ -95,14 +99,18 @@ export function compileDocumentSet(
   // Pass 1: Build all non-cover sheets first so exact sheetCount & scaleLabels populate G0.01
   const draftNonCover: SheetDocument[] = []
 
-  // When a caller spreads `...DEFAULT_SHEET_VISIBILITY` purely to turn one flag off (e.g. `{ ...DEFAULT_SHEET_VISIBILITY, sitePlan: false }`),
+  // When a caller spreads `...DEFAULT_SHEET_VISIBILITY` purely to flip one flag from its default (e.g. `{ ...DEFAULT_SHEET_VISIBILITY, sitePlan: false }` or `{ ...DEFAULT_SHEET_VISIBILITY, paintMap: true }`),
   // do not treat the remaining untouched `true` defaults as explicit force-overrides (`AF-P3-02`).
   const sheetOv = configOverrides?.sheets
   const defaultSheetKeyCount = Object.keys(DEFAULT_SHEET_VISIBILITY).length
   const isSuppressingFullSpread =
     sheetOv !== undefined &&
     Object.keys(sheetOv).length >= defaultSheetKeyCount &&
-    Object.values(sheetOv).some((v) => v === false)
+    Object.entries(DEFAULT_SHEET_VISIBILITY).some(
+      ([k, defVal]) =>
+        (defVal === true && (sheetOv as Record<string, unknown>)[k] === false) ||
+        (defVal === false && (sheetOv as Record<string, unknown>)[k] === true),
+    )
 
   const explicitSitePlanOverride = !isSuppressingFullSpread && sheetOv?.sitePlan === true
   const shouldEmitSitePlan =
@@ -204,6 +212,39 @@ export function compileDocumentSet(
         sheetCount: 99,
       }),
     )
+  }
+
+  if (flags.paintMap === true) {
+    let paintSheetSeq = 1
+    for (let i = 0; i < Math.max(1, model.levels.length); i++) {
+      const lvl = model.levels[i]
+      if (lvl && model.levels.length > 1) {
+        const hasConditionedRooms = lvl.rooms.some((r) => !r.isOutdoor && !/\bgarage\b/i.test(r.name))
+        if (lvl.walls.length === 0 && lvl.rooms.length === 0) continue
+        if (lvl.rooms.length > 0 && !hasConditionedRooms) continue
+      }
+      const sheetId = `A9.${String(paintSheetSeq++).padStart(2, '0')}`
+      draftNonCover.push(
+        buildPaintMapSheet({
+          model,
+          level: lvl,
+          sheetId,
+          sheetIndexPos: 2 + draftNonCover.length,
+          sheetCount: 99,
+        }),
+      )
+    }
+    if (paintSheetSeq === 1) {
+      draftNonCover.push(
+        buildPaintMapSheet({
+          model,
+          level: model.levels[0],
+          sheetId: 'A9.01',
+          sheetIndexPos: 2 + draftNonCover.length,
+          sheetCount: 99,
+        }),
+      )
+    }
   }
 
   const explicitInteriorElevOverride = !isSuppressingFullSpread && sheetOv?.interiorElevations === true
