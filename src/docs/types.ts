@@ -658,6 +658,7 @@ export type SheetVisibilityFlags = {
   readonly sections: boolean
   readonly schedules: boolean
   readonly paintMap?: boolean
+  readonly masonryMap?: boolean
   readonly interiorElevations: boolean
   readonly foundationPlan: boolean
   readonly structural: boolean
@@ -704,6 +705,7 @@ export const DEFAULT_SHEET_VISIBILITY: SheetVisibilityFlags = {
   sections: true,
   schedules: true,
   paintMap: false,
+  masonryMap: false,
   interiorElevations: true,
   foundationPlan: true,
   structural: true,

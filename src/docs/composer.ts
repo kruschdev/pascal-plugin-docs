@@ -24,6 +24,7 @@ import { buildFloorplanSheet } from './sheets/floorplan'
 import { buildFoundationPlanSheet } from './sheets/foundation-plan'
 import { buildInteriorElevationSheets } from './sheets/interior-elevations'
 import { buildPaintMapSheet } from './sheets/paint-map'
+import { buildMasonryMapSheet } from './sheets/masonry-map'
 import { buildReflectedCeilingPlanSheet } from './sheets/rcp'
 import { buildRoofPlanSheet } from './sheets/roof-plan'
 import { buildSchedulesSheet } from './sheets/schedules-sheet'
@@ -214,8 +215,8 @@ export function compileDocumentSet(
     )
   }
 
+  let nextA9Seq = 1
   if (flags.paintMap === true) {
-    let paintSheetSeq = 1
     for (let i = 0; i < Math.max(1, model.levels.length); i++) {
       const lvl = model.levels[i]
       if (lvl && model.levels.length > 1) {
@@ -223,7 +224,7 @@ export function compileDocumentSet(
         if (lvl.walls.length === 0 && lvl.rooms.length === 0) continue
         if (lvl.rooms.length > 0 && !hasConditionedRooms) continue
       }
-      const sheetId = `A9.${String(paintSheetSeq++).padStart(2, '0')}`
+      const sheetId = `A9.${String(nextA9Seq++).padStart(2, '0')}`
       draftNonCover.push(
         buildPaintMapSheet({
           model,
@@ -234,17 +235,31 @@ export function compileDocumentSet(
         }),
       )
     }
-    if (paintSheetSeq === 1) {
+    if (nextA9Seq === 1) {
       draftNonCover.push(
         buildPaintMapSheet({
           model,
           level: model.levels[0],
-          sheetId: 'A9.01',
+          sheetId: `A9.${String(nextA9Seq++).padStart(2, '0')}`,
           sheetIndexPos: 2 + draftNonCover.length,
           sheetCount: 99,
         }),
       )
     }
+  }
+
+  if (flags.masonryMap === true) {
+    const primaryLevel = model.levels.find((l) => l.walls.length > 0) ?? model.levels[0]
+    const masonrySheetId = `A9.${String(Math.max(2, nextA9Seq++)).padStart(2, '0')}`
+    draftNonCover.push(
+      buildMasonryMapSheet({
+        model,
+        level: primaryLevel,
+        sheetId: masonrySheetId,
+        sheetIndexPos: 2 + draftNonCover.length,
+        sheetCount: 99,
+      }),
+    )
   }
 
   const explicitInteriorElevOverride = !isSuppressingFullSpread && sheetOv?.interiorElevations === true
