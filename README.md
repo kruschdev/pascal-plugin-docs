@@ -49,13 +49,38 @@ I built `@kruschdev/pascal-plugin-docs` on top of `@kruschdev/pascal-mep-kernel`
 
 ## Zero-Dependency Vector Export & Bidirectional IFC4 BIM
 
-All 2D exports consume the same `SheetDocument` Vector IR (`src/docs/types.ts`) with AIA CAD Layers (`A-WALL`, `A-CLNG`, `A-CASE`, `A-DOOR`, `A-GLAZ`, `A-ROOF`, `C-PROP`, `C-PROP-SETB`, `A-ANNO-DIMS`, `S-FNDN`, `S-BEAM`, `M-DUCT-SUPP`, `P-SANR`, `E-PANL`, etc.):
+All 2D exports consume the same `SheetDocument` Vector IR (`src/docs/types.ts`) with AIA CAD Layers (`A-WALL`, `A-WALL-PATT`, `A-CLNG`, `A-CASE`, `A-DOOR`, `A-GLAZ`, `A-ROOF`, `C-PROP`, `C-PROP-SETB`, `A-ANNO-DIMS`, `S-FNDN`, `S-BEAM`, `M-DUCT-SUPP`, `P-SANR`, `E-PANL`, etc.):
 
 - **Multi-Page Vector PDF 1.4 (`exportDocumentSetPdf`)**: True physical paper scale in points (`ARCH D 24"x36"`, `ARCH C 18"x24"`, `ANSI B 11"x17"`, `ISO A1`, `ISO A3`), embedded Helvetica/Courier Type1 fonts, AIA pen weights, dash patterns, and exact byte-offset `xref` table. Works in both Browser and Node/Bun.
 - **Standalone Vector SVG (`renderSheetSvg`)**: Print-to-scale SVG with `<g data-layer="...">` AIA layer grouping and both `plot-white` and `blueprint` themes.
 - **Layered AutoCAD DXF R12 (`exportSheetDxf`)**: ASCII `AC1009` DXF with `LTYPE` and AIA `LAYER` tables (ACI colors) in inches (Imperial) or millimeters (Metric) for direct handoff to AutoCAD, BricsCAD, QCAD, LibreCAD, or Revit.
 - **Bidirectional IFC4 3D BIM (`exportSceneToIfc4` & `importIfc4ToScene`)**: Pure-TypeScript ISO-10303-21 STEP writer & parser (zero WASM/deps) supporting site parcels & setbacks, multi-building & cumulative multi-story elevations, walls, hosted door/window voids & fills, slabs with holes, ceilings, rooms (`IFCSPACE`), all 7 roof types, roof-hosted skylights, chimneys, roof hatches/chases/vents, stairs, fences, structural beams/columns, ground-level concrete foundations (`IFCFOOTING.STRIP_FOOTING` with `Pset_PascalFoundation` round-trip), stitched multi-segment MEP runs, panels/equipment/fixtures, furnishings, automatic mm/cm/m/ft/in unit conversion, and external Revit / ArchiCAD / IfcOpenShell / IFC2x3 imports.
 - **Schedules CSV (`formatSchedulesCsv`)**: RFC-4180 and formula-injection-safe consolidated CSV export.
+
+## Headless Programmatic Usage (Including Opt-In Sheet `A9.01`)
+
+```ts
+import {
+  auditDocumentSetDrafting,
+  compileDocumentSet,
+  exportDocumentSetPdf,
+  exportSheetDxf,
+  renderSheetSvg,
+} from '@kruschdev/pascal-plugin-docs/docs'
+
+const docSet = compileDocumentSet(scene.nodes, {
+  projectName: 'Ridgeview Showcase Residence',
+  sheets: { paintMap: true }, // Opts in Sheet A9.01 Contractor Paint & Finish Map
+})
+
+const findings = auditDocumentSetDrafting(docSet)
+const pdfBytes = exportDocumentSetPdf(docSet)
+
+for (const sheet of docSet.sheets) {
+  const svg = renderSheetSvg(sheet, { theme: 'plot-white' })
+  const dxf = exportSheetDxf(sheet)
+}
+```
 
 ## Persistent Scene Nodes (`docs:*`) & 16 Agent Tools
 
