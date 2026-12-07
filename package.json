@@ -1,6 +1,6 @@
 {
   "name": "@kruschdev/pascal-plugin-docs",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Bidirectional 2D <-> 3D Architectural & Civil Construction Document + Blueprint Ingestion plugin for Pascal Editor: live NCS/AIA Sheet Viewer (G0 Cover, A0-A5 Architectural, A9.01 Contractor Paint & Finish Maps, C-Series Civil Grading/Drainage/Utility & S1/M1/P1/E1 Structural/MEP sheets) with zero-dependency to-scale Vector PDF, SVG, Layered AutoCAD DXF, and IFC4 BIM export/import, plus calibrated 2D blueprint tracing underlays, deterministic DXF/schedule/field-markup parsers, keynote bijection QA auditor, and atomic BlueprintSpec-to-3D scene compiler.",
   "author": "kruschdev <kruschdev@users.noreply.github.com>",
   "license": "MIT",
