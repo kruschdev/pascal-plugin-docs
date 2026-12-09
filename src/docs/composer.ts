@@ -12,6 +12,13 @@ import { auditDocumentReadiness } from './audit'
 import { auditDocumentSetDrafting } from './drafting-lint'
 import { extractBuildingModel } from './extract'
 import { buildDocumentSchedules } from './schedules'
+import {
+  buildConversionReport,
+  CONVERSION_REPORT_SCHEMA_VERSION,
+  type ConversionReport,
+  type ConversionReportInput,
+} from './conversion-report'
+import { buildConversionReportSheet } from './sheets/conversion-report-sheet'
 import { buildCoverSheet } from './sheets/cover'
 import {
   buildElectricalSheets,
@@ -39,6 +46,22 @@ import {
   type SheetDocument,
 } from './types'
 
+export type CompileDocumentSetOverrides = DocumentSetConfigOverrides & {
+  readonly conversionReport?: ConversionReport | ConversionReportInput | undefined
+}
+
+function isCompiledConversionReport(
+  value: ConversionReport | ConversionReportInput,
+): value is ConversionReport {
+  return (
+    'schemaVersion' in value &&
+    value.schemaVersion === CONVERSION_REPORT_SCHEMA_VERSION &&
+    'summaryCounts' in value &&
+    typeof value.summaryCounts === 'object' &&
+    value.summaryCounts !== null
+  )
+}
+
 type MemoEntry = {
   readonly keys: readonly string[]
   readonly refs: readonly unknown[]
@@ -55,15 +78,19 @@ function stableSerialize(val: unknown, seen: WeakSet<object> = new WeakSet()): s
   if (val === null || typeof val !== 'object') return JSON.stringify(val)
   if (seen.has(val)) return '"[Circular]"'
   seen.add(val)
-  if (Array.isArray(val)) return `[${val.map((item) => stableSerialize(item, seen)).join(',')}]`
-  return `{${Object.entries(val as Record<string, unknown>)
-    .filter(([, v]) => v !== undefined)
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([k, v]) => `${JSON.stringify(k)}:${stableSerialize(v, seen)}`)
-    .join(',')}}`
+  try {
+    if (Array.isArray(val)) return `[${val.map((item) => stableSerialize(item, seen)).join(',')}]`
+    return `{${Object.entries(val as Record<string, unknown>)
+      .filter(([, v]) => v !== undefined)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([k, v]) => `${JSON.stringify(k)}:${stableSerialize(v, seen)}`)
+      .join(',')}}`
+  } finally {
+    seen.delete(val)
+  }
 }
 
-function serializeConfigOverrides(overrides?: DocumentSetConfigOverrides): string {
+function serializeConfigOverrides(overrides?: CompileDocumentSetOverrides): string {
   if (!overrides) return '__default__'
   const entries = Object.entries(overrides)
     .filter(([, v]) => v !== undefined)
@@ -74,7 +101,7 @@ function serializeConfigOverrides(overrides?: DocumentSetConfigOverrides): strin
 
 export function compileDocumentSet(
   nodes: Readonly<Record<string, SceneNodeLike>>,
-  configOverrides?: DocumentSetConfigOverrides,
+  configOverrides?: CompileDocumentSetOverrides,
 ): CompiledDocumentSet {
   const canMemo = nodes !== null && typeof nodes === 'object'
   const cacheKey = serializeConfigOverrides(configOverrides)
@@ -99,6 +126,25 @@ export function compileDocumentSet(
 
   // Pass 1: Build all non-cover sheets first so exact sheetCount & scaleLabels populate G0.01
   const draftNonCover: SheetDocument[] = []
+
+  if (configOverrides?.conversionReport !== undefined) {
+    const reportInput = configOverrides.conversionReport
+    const resolvedReport: ConversionReport = isCompiledConversionReport(reportInput)
+      ? reportInput
+      : buildConversionReport({
+          ...reportInput,
+          projectName: reportInput.projectName ?? model.config.projectName,
+          projectNumber: reportInput.projectNumber ?? model.config.projectNumber,
+        })
+    draftNonCover.push(
+      buildConversionReportSheet({
+        report: resolvedReport,
+        config: model.config,
+        sheetIndexPos: 2 + draftNonCover.length,
+        sheetCount: 99,
+      }),
+    )
+  }
 
   // When a caller spreads `...DEFAULT_SHEET_VISIBILITY` purely to flip one flag from its default (e.g. `{ ...DEFAULT_SHEET_VISIBILITY, sitePlan: false }` or `{ ...DEFAULT_SHEET_VISIBILITY, paintMap: true }`),
   // do not treat the remaining untouched `true` defaults as explicit force-overrides (`AF-P3-02`).
