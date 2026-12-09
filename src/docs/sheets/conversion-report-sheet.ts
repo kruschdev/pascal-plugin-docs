@@ -66,9 +66,11 @@ function buildProportionalColumns(
   return specs.map((spec, idx) => {
     const ratio = safeRatios[idx]!
     const isLast = idx === specs.length - 1
+    const remainingMin = (specs.length - 1 - idx) * minColW
+    const maxAllowed = Math.max(0, safeTotalW - consumed - remainingMin)
     const widthMm = isLast
       ? Math.max(0, safeTotalW - consumed)
-      : Math.min(Math.max(0, safeTotalW - consumed), Math.max(minColW, (safeTotalW * ratio) / ratioSum))
+      : Math.min(maxAllowed, Math.max(minColW, (safeTotalW * ratio) / ratioSum))
     consumed += widthMm
     return {
       label: spec.label,
@@ -194,13 +196,14 @@ export function buildConversionReportSheet(
     fillOpacity: 0.06,
     strokeWidthMm: 0.35,
   })
+  const bannerTitleName = (params.config?.projectName?.trim() || report.projectName).toUpperCase()
   primitives.push({
     kind: 'text',
     layer: 'A-ANNO-TEXT',
     x: area.x + pad,
     y: area.y + bannerH * 0.34,
     text: truncateText(
-      `CONVERSION & MODELING DECISIONS REPORT — ${report.projectName.toUpperCase()} (${report.houseSlug})`,
+      `CONVERSION & MODELING DECISIONS REPORT — ${bannerTitleName} (${report.houseSlug})`,
       compact ? 74 : 96,
     ),
     fontSizeMm: titleFont,

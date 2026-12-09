@@ -9,6 +9,7 @@ import {
   serializeConversionReportJson,
 } from '../docs/conversion-report'
 import { buildConversionReportSheet } from '../docs/sheets/conversion-report-sheet'
+import { compileDocumentSet } from '../docs/composer'
 import { collectLayersUsed, computeSheetLayout } from '../docs/titleblock'
 import { DEFAULT_DOCUMENT_CONFIG, type DocumentSetConfig } from '../docs/types'
 
@@ -482,5 +483,93 @@ describe('Pattern 5B — Conversion & Modeling Decisions Report (INV-PLAMO-06)',
     const sheetJson = JSON.stringify(emojiSheet)
     // Lone surrogates serialize as \ud800..\udfff escape sequences in JSON.stringify
     expect(/\\ud[89ab][0-9a-f]{2}|\\ud[c-f][0-9a-f]{2}/i.test(sheetJson)).toBe(false)
+
+    // Round 4 /audit-fix regressions:
+    // 1. Deduplicated lockedNodeIds count, totalSkuInstances floor, explicit ambiguity id precedence, and config.projectName banner override + narrow-column non-zero reservation
+    const r4Report = buildConversionReport({
+      houseSlug: 'harbor-r4',
+      projectName: 'Fallback Project Name',
+      layerLocks: [
+        {
+          lockId: 'lk-dup',
+          scopeKey: 'nodeIds:a,b',
+          contentHash: 'deadbeef1234',
+          lockedNodeIds: ['wall_a', 'wall_a', 'wall_b'],
+          lockedAtPhase: 'SHELL',
+          lockedBy: 'user',
+          active: true,
+        },
+      ],
+      skuStepProvenance: {
+        totalSkuInstances: 1,
+        resolvedStepInstances: 2,
+        uniqueStepParts: 1,
+        missingStepSkus: ['SKU-MISS-1', 'SKU-MISS-2'],
+      },
+      modelingDecisions: [
+        {
+          id: 'DEC-10',
+          category: 'roof',
+          summary: 'Ridge height assumed',
+          rationale: 'Blurry elevation',
+          confidence: 'unresolved',
+          sourceRef: 'A2.1',
+        },
+      ],
+      unresolvedAmbiguities: [
+        {
+          id: 'CUSTOM-AMB-99',
+          category: 'modeling-decision',
+          sourceKey: 'decision:DEC-10',
+          description: 'Explicit caller override for DEC-10',
+          impact: 'Permit hold',
+          recommendedAction: 'Field verify ridge',
+        },
+      ],
+    })
+    expect(r4Report.layerLocks[0]!.lockedNodeCount).toBe(2)
+    expect(r4Report.skuStepProvenance.totalSkuInstances).toBe(4)
+    expect(r4Report.unresolvedAmbiguities.find((a) => a.sourceKey === 'decision:DEC-10')?.id).toBe('CUSTOM-AMB-99')
+
+    const narrowCfg: DocumentSetConfig = {
+      ...DEFAULT_DOCUMENT_CONFIG,
+      projectName: 'Override Harbor Title',
+      paperSize: 'ANSI_B',
+    }
+    const r4Sheet = buildConversionReportSheet({ report: r4Report, config: narrowCfg })
+    const sheetTexts = r4Sheet.primitives
+      .filter((p) => p.kind === 'text')
+      .map((p) => (p as { text: string }).text)
+    expect(sheetTexts.some((t) => t.includes('OVERRIDE HARBOR TITLE'))).toBe(true)
+
+    // 2. compileDocumentSet memoizes even when configOverrides contains literal 'circ:' substring
+    const sceneNodes = {
+      bldg_1: {
+        id: 'bldg_1',
+        type: 'building',
+        name: 'Building circ:literal test',
+        children: ['lvl_1'],
+      },
+      lvl_1: {
+        id: 'lvl_1',
+        type: 'level',
+        parentId: 'bldg_1',
+        name: 'Level 1',
+        level: 0,
+        elevation: 0,
+        height: 2.8,
+        children: [],
+      },
+    } as unknown as Parameters<typeof compileDocumentSet>[0]
+    const set1 = compileDocumentSet(sceneNodes, {
+      projectName: 'Project circ:token memo check',
+      conversionReport: r4Report,
+    })
+    const set2 = compileDocumentSet(sceneNodes, {
+      projectName: 'Project circ:token memo check',
+      conversionReport: r4Report,
+    })
+    expect(set1.sheets.some((s) => s.sheetId === 'G0.02')).toBe(true)
+    expect(set2).toBe(set1)
   })
 })

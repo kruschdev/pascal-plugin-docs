@@ -79,47 +79,62 @@ function compareCodePointKey(a: string, b: string): number {
 function stableSerialize(
   val: unknown,
   inStack: Map<object, number> = new Map(),
-  state: { hasOpaque: boolean; nextId: number; dagMemo: Map<object, string> } = {
+  state: { hasOpaque: boolean; dagMemo: Map<object, string> } = {
     hasOpaque: false,
-    nextId: 0,
     dagMemo: new Map(),
   },
-): string {
-  if (typeof val === 'bigint') return `bigint:${val}`
+): { text: string; minCycleDepth: number } {
+  if (typeof val === 'bigint') return { text: `bigint:${val}`, minCycleDepth: Infinity }
   if (typeof val === 'number') {
-    if (!Number.isFinite(val)) return `num:${val}`
-    return Object.is(val, -0) ? 'num:-0' : `json:${JSON.stringify(val)}`
+    if (!Number.isFinite(val)) return { text: `num:${val}`, minCycleDepth: Infinity }
+    return {
+      text: Object.is(val, -0) ? 'num:-0' : `json:${JSON.stringify(val)}`,
+      minCycleDepth: Infinity,
+    }
   }
   if (typeof val === 'symbol' || typeof val === 'function') {
     state.hasOpaque = true
-    return `opaque:${typeof val}`
+    return { text: `opaque:${typeof val}`, minCycleDepth: Infinity }
   }
-  if (val === null || typeof val !== 'object') return `json:${JSON.stringify(val)}`
-  const activeId = inStack.get(val)
-  if (activeId !== undefined) return `circ:${activeId}`
+  if (val === null || typeof val !== 'object') {
+    return { text: `json:${JSON.stringify(val)}`, minCycleDepth: Infinity }
+  }
+  const activeDepth = inStack.get(val)
+  if (activeDepth !== undefined) {
+    return { text: `circ:${inStack.size - activeDepth}`, minCycleDepth: activeDepth }
+  }
   const cachedDag = state.dagMemo.get(val)
-  if (cachedDag !== undefined) return cachedDag
-  const myId = state.nextId++
-  inStack.set(val, myId)
-  let hadCycle = false
+  if (cachedDag !== undefined) return { text: cachedDag, minCycleDepth: Infinity }
+
+  const myDepth = inStack.size
+  inStack.set(val, myDepth)
+  let minCycleDepth = Infinity
   try {
     let out: string
     if (Array.isArray(val)) {
-      out = `[${val.map((item) => stableSerialize(item, inStack, state)).join(',')}]`
+      const parts = val.map((item) => {
+        const r = stableSerialize(item, inStack, state)
+        if (r.minCycleDepth < minCycleDepth) minCycleDepth = r.minCycleDepth
+        return r.text
+      })
+      out = `[${parts.join(',')}]`
     } else {
       const rec = val as Record<string, unknown>
       const keys = Object.keys(rec)
         .filter((k) => rec[k] !== undefined)
         .sort(compareCodePointKey)
-      out = `{${keys
-        .map((k) => `${JSON.stringify(k)}:${stableSerialize(rec[k], inStack, state)}`)
-        .join(',')}}`
+      const parts = keys.map((k) => {
+        const r = stableSerialize(rec[k], inStack, state)
+        if (r.minCycleDepth < minCycleDepth) minCycleDepth = r.minCycleDepth
+        return `${JSON.stringify(k)}:${r.text}`
+      })
+      out = `{${parts.join(',')}}`
     }
-    hadCycle = out.includes('circ:')
-    if (!hadCycle) {
+    if (minCycleDepth >= myDepth) {
       state.dagMemo.set(val, out)
+      minCycleDepth = Infinity
     }
-    return out
+    return { text: out, minCycleDepth }
   } finally {
     inStack.delete(val)
   }
@@ -141,8 +156,8 @@ function serializeConfigOverrides(overrides?: CompileDocumentSetOverrides): stri
       writable: true,
     })
   }
-  const state = { hasOpaque: false, nextId: 0, dagMemo: new Map<object, string>() }
-  const serialized = stableSerialize(cleanObj, new Map(), state)
+  const state = { hasOpaque: false, dagMemo: new Map<object, string>() }
+  const serialized = stableSerialize(cleanObj, new Map(), state).text
   return state.hasOpaque ? null : serialized
 }
 

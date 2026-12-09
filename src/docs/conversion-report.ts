@@ -371,9 +371,7 @@ function normalizeLayerLocks(
     const nodeCount =
       lock.lockedNodeCount !== undefined
         ? clampNonNegativeInt(lock.lockedNodeCount)
-        : lock.lockedNodeIds
-          ? lock.lockedNodeIds.length
-          : 0
+        : dedupeAndSortStrings(lock.lockedNodeIds).length
     const reason = cleanText(lock.reason)
     const unlockedAt = cleanText(lock.unlockedAt)
     return {
@@ -454,7 +452,7 @@ function normalizeSkuStepProvenance(
   const missingStepSkus = dedupeAndSortStrings(raw?.missingStepSkus)
   const resolvedStepInstances = clampNonNegativeInt(raw?.resolvedStepInstances)
   const totalSkuInstances = Math.max(
-    resolvedStepInstances,
+    resolvedStepInstances + missingStepSkus.length,
     clampNonNegativeInt(raw?.totalSkuInstances),
   )
   const uniqueStepParts = clampNonNegativeInt(raw?.uniqueStepParts)
@@ -600,6 +598,7 @@ function buildUnresolvedAmbiguities(params: {
       (a, b) =>
         AMBIGUITY_CATEGORY_ORDER[a.category] - AMBIGUITY_CATEGORY_ORDER[b.category] ||
         compareCodePoint(a.sourceKey, b.sourceKey) ||
+        (a.explicitId.length > 0 ? 0 : 1) - (b.explicitId.length > 0 ? 0 : 1) ||
         compareCodePoint(a.explicitId, b.explicitId) ||
         compareCodePoint(a.description, b.description) ||
         compareCodePoint(a.impact, b.impact) ||
@@ -607,7 +606,9 @@ function buildUnresolvedAmbiguities(params: {
     )
     for (const item of normalizedExplicit) {
       if (resolvedSet.has(item.sourceKey)) continue
-      stagedByKey.set(item.sourceKey, item)
+      if (!stagedByKey.has(item.sourceKey)) {
+        stagedByKey.set(item.sourceKey, item)
+      }
     }
   }
 
