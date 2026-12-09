@@ -386,5 +386,69 @@ describe('Pattern 5B — Conversion & Modeling Decisions Report (INV-PLAMO-06)',
     })
     expect(ambRes1.unresolvedAmbiguities).toEqual(ambRes2.unresolvedAmbiguities)
     expect(serializeConversionReportJson(ambRes1)).toBe(serializeConversionReportJson(ambRes2))
+
+    // Round 2 /audit-fix regressions:
+    // 1. Duplicate tradeAudits entries are permutation-invariant (fail > warn > pass)
+    // 2. "__proto__" in inputFingerprints is retained as an own property without mutating Object.prototype
+    // 3. Invalid runtime union values (category, status, source, confidence) normalize safely without throwing
+    // 4. Backticks in Markdown cells never break GFM table columns
+    const fpWithProto = JSON.parse('{"__proto__":"deadbeef01","spec.md":"cafe1234"}') as Record<string, string>
+    const tradesForward = [
+      { trade: 'structural' as const, status: 'pass' as const },
+      { trade: 'structural' as const, status: 'fail' as const, defectCodes: ['STR-01'] },
+    ]
+    const tradesRev = [...tradesForward].reverse()
+
+    const r1 = buildConversionReport({
+      houseSlug: 'harbor`slug',
+      inputFingerprints: fpWithProto,
+      tradeAudits: tradesForward,
+      blueprintReconciliation: [
+        {
+          metric: 'Area',
+          blueprintTruthValue: '100',
+          compiledModelValue: '100',
+          delta: '0',
+          status: 'INVALID_STATUS' as unknown as 'match',
+          sourceRef: 'A1',
+        },
+      ],
+      unresolvedAmbiguities: [
+        {
+          category: 'toString' as unknown as 'general',
+          description: 'Check 5`-6" note',
+        },
+      ],
+    })
+    const r2 = buildConversionReport({
+      houseSlug: 'harbor`slug',
+      inputFingerprints: fpWithProto,
+      tradeAudits: tradesRev,
+      blueprintReconciliation: [
+        {
+          metric: 'Area',
+          blueprintTruthValue: '100',
+          compiledModelValue: '100',
+          delta: '0',
+          status: 'INVALID_STATUS' as unknown as 'match',
+          sourceRef: 'A1',
+        },
+      ],
+      unresolvedAmbiguities: [
+        {
+          category: 'toString' as unknown as 'general',
+          description: 'Check 5`-6" note',
+        },
+      ],
+    })
+    expect(serializeConversionReportJson(r1)).toBe(serializeConversionReportJson(r2))
+    expect(r1.summaryCounts.inputFingerprintCount).toBe(2)
+    expect(Object.hasOwn(r1.inputFingerprints, '__proto__')).toBe(true)
+    expect(r1.tradeAudits.find((t) => t.trade === 'structural')?.status).toBe('fail')
+    expect(r1.blueprintReconciliation[0]?.status).toBe('unverified')
+    expect(r1.unresolvedAmbiguities[0]?.category).toBe('general')
+    const md = formatConversionReportMarkdown(r1)
+    expect(md).not.toContain('harbor`slug')
+    expect(md).toContain("harbor'slug")
   })
 })

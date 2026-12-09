@@ -125,6 +125,7 @@ export function compileDocumentSet(
   const flags = model.config.sheets
 
   // Pass 1: Build all non-cover sheets first so exact sheetCount & scaleLabels populate G0.01
+  const DRAFT_SHEET_COUNT_SENTINEL = 999_999
   const draftNonCover: SheetDocument[] = []
 
   if (configOverrides?.conversionReport !== undefined) {
@@ -133,15 +134,19 @@ export function compileDocumentSet(
       ? reportInput
       : buildConversionReport({
           ...reportInput,
-          projectName: reportInput.projectName ?? model.config.projectName,
-          projectNumber: reportInput.projectNumber ?? model.config.projectNumber,
+          projectName: reportInput.projectName?.trim()
+            ? reportInput.projectName
+            : model.config.projectName,
+          projectNumber: reportInput.projectNumber?.trim()
+            ? reportInput.projectNumber
+            : model.config.projectNumber,
         })
     draftNonCover.push(
       buildConversionReportSheet({
         report: resolvedReport,
         config: model.config,
         sheetIndexPos: 2 + draftNonCover.length,
-        sheetCount: 99,
+        sheetCount: DRAFT_SHEET_COUNT_SENTINEL,
       }),
     )
   }
@@ -168,7 +173,7 @@ export function compileDocumentSet(
       buildSitePlanSheet({
         model,
         sheetIndexPos: 2 + draftNonCover.length,
-        sheetCount: 99,
+        sheetCount: DRAFT_SHEET_COUNT_SENTINEL,
       }),
     )
   }
@@ -183,7 +188,7 @@ export function compileDocumentSet(
           level: lvl,
           sheetId,
           sheetIndexPos: 2 + draftNonCover.length,
-          sheetCount: 99,
+          sheetCount: DRAFT_SHEET_COUNT_SENTINEL,
         }),
       )
     }
@@ -204,7 +209,7 @@ export function compileDocumentSet(
           level: lvl,
           sheetId,
           sheetIndexPos: 2 + draftNonCover.length,
-          sheetCount: 99,
+          sheetCount: DRAFT_SHEET_COUNT_SENTINEL,
         }),
       )
       rcpIdx += 1
@@ -226,7 +231,7 @@ export function compileDocumentSet(
         model,
         sheetId: roofSheetId,
         sheetIndexPos: 2 + draftNonCover.length,
-        sheetCount: 99,
+        sheetCount: DRAFT_SHEET_COUNT_SENTINEL,
       }),
     )
   }
@@ -235,7 +240,7 @@ export function compileDocumentSet(
     const elevs = buildElevationSheets({
       model,
       startIndexPos: 2 + draftNonCover.length,
-      sheetCount: 99,
+      sheetCount: DRAFT_SHEET_COUNT_SENTINEL,
     })
     draftNonCover.push(...elevs)
   }
@@ -245,7 +250,7 @@ export function compileDocumentSet(
       ...buildSectionSheets({
         model,
         startIndexPos: 2 + draftNonCover.length,
-        sheetCount: 99,
+        sheetCount: DRAFT_SHEET_COUNT_SENTINEL,
       }),
     )
   }
@@ -256,7 +261,7 @@ export function compileDocumentSet(
         model,
         schedules,
         sheetIndexPos: 2 + draftNonCover.length,
-        sheetCount: 99,
+        sheetCount: DRAFT_SHEET_COUNT_SENTINEL,
       }),
     )
   }
@@ -277,7 +282,7 @@ export function compileDocumentSet(
           level: lvl,
           sheetId,
           sheetIndexPos: 2 + draftNonCover.length,
-          sheetCount: 99,
+          sheetCount: DRAFT_SHEET_COUNT_SENTINEL,
         }),
       )
     }
@@ -288,7 +293,7 @@ export function compileDocumentSet(
           level: model.levels[0],
           sheetId: `A9.${String(nextA9Seq++).padStart(2, '0')}`,
           sheetIndexPos: 2 + draftNonCover.length,
-          sheetCount: 99,
+          sheetCount: DRAFT_SHEET_COUNT_SENTINEL,
         }),
       )
     }
@@ -303,7 +308,7 @@ export function compileDocumentSet(
         level: primaryLevel,
         sheetId: masonrySheetId,
         sheetIndexPos: 2 + draftNonCover.length,
-        sheetCount: 99,
+        sheetCount: DRAFT_SHEET_COUNT_SENTINEL,
       }),
     )
   }
@@ -314,7 +319,7 @@ export function compileDocumentSet(
       ...buildInteriorElevationSheets({
         model,
         startIndexPos: 2 + draftNonCover.length,
-        sheetCount: 99,
+        sheetCount: DRAFT_SHEET_COUNT_SENTINEL,
         includeEmptyWetRooms: explicitInteriorElevOverride,
       }),
     )
@@ -335,7 +340,7 @@ export function compileDocumentSet(
         level: groundLevelForFdn,
         sheetId: 'S1.00',
         sheetIndexPos: 2 + draftNonCover.length,
-        sheetCount: 99,
+        sheetCount: DRAFT_SHEET_COUNT_SENTINEL,
       }),
     )
   }
@@ -345,7 +350,7 @@ export function compileDocumentSet(
       ...buildStructuralSheets({
         model,
         startIndexPos: 2 + draftNonCover.length,
-        sheetCount: 99,
+        sheetCount: DRAFT_SHEET_COUNT_SENTINEL,
       }),
     )
   }
@@ -355,7 +360,7 @@ export function compileDocumentSet(
       ...buildMechanicalSheets({
         model,
         startIndexPos: 2 + draftNonCover.length,
-        sheetCount: 99,
+        sheetCount: DRAFT_SHEET_COUNT_SENTINEL,
       }),
     )
   }
@@ -365,7 +370,7 @@ export function compileDocumentSet(
       ...buildPlumbingSheets({
         model,
         startIndexPos: 2 + draftNonCover.length,
-        sheetCount: 99,
+        sheetCount: DRAFT_SHEET_COUNT_SENTINEL,
       }),
     )
   }
@@ -375,7 +380,7 @@ export function compileDocumentSet(
       ...buildElectricalSheets({
         model,
         startIndexPos: 2 + draftNonCover.length,
-        sheetCount: 99,
+        sheetCount: DRAFT_SHEET_COUNT_SENTINEL,
       }),
     )
   }
@@ -387,7 +392,7 @@ export function compileDocumentSet(
   const finalizedNonCover: SheetDocument[] = draftNonCover.map((sheet, idx) => {
     const actualPos = offset + idx
     const patchedPrimitives = sheet.primitives.map((pr) =>
-      pr.kind === 'text' && /^SHEET \(\d+ OF 99\)$/.test(pr.text)
+      pr.kind === 'text' && /^SHEET \(\d+ OF 999999\)$/.test(pr.text)
         ? { ...pr, text: `SHEET (${actualPos} OF ${totalCount})` }
         : pr,
     )

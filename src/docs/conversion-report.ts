@@ -251,6 +251,29 @@ function formatSequentialId(prefix: 'DEC' | 'AMB', indexOneBased: number): strin
   return `${prefix}-${String(indexOneBased).padStart(3, '0')}`
 }
 
+const VALID_BLUEPRINT_STATUSES = new Set<BlueprintReconciliationStatus>([
+  'match',
+  'within-tolerance',
+  'diverged',
+  'unverified',
+])
+
+const VALID_DATUM_SOURCES = new Set<DatumResolutionSource>(['verified', 'inferred', 'assumed'])
+
+const TRADE_AUDIT_STATUS_RANK: Readonly<Record<TradeAuditStatus, number>> = {
+  fail: 0,
+  warn: 1,
+  pass: 2,
+  'not-evaluated': 3,
+}
+
+const VALID_DECISION_CONFIDENCE = new Set<DecisionConfidence>([
+  'verified',
+  'inferred',
+  'assumed',
+  'unresolved',
+])
+
 function normalizeInputFingerprints(
   raw: Readonly<Record<string, string>> | undefined,
 ): Readonly<Record<string, string>> {
@@ -265,30 +288,34 @@ function normalizeInputFingerprints(
     }
   }
   entries.sort((a, b) => compareCodePoint(a[0], b[0]) || compareCodePoint(a[1], b[1]))
-  const out: Record<string, string> = {}
-  for (const [k, v] of entries) {
-    out[k] = v
-  }
-  return out
+  return Object.fromEntries(entries)
 }
 
 function normalizeBlueprintReconciliation(
   rows: readonly BlueprintReconciliationRow[] | undefined,
 ): BlueprintReconciliationRow[] {
   if (!rows || rows.length === 0) return []
-  const normalized = rows.map((row) => ({
-    metric: cleanText(row.metric, 'Unnamed Metric'),
-    blueprintTruthValue: cleanText(row.blueprintTruthValue, 'N/A'),
-    compiledModelValue: cleanText(row.compiledModelValue, 'N/A'),
-    delta: cleanText(row.delta, '0'),
-    status: row.status,
-    sourceRef: cleanText(row.sourceRef, 'Turn-0 Blueprint'),
-  }))
+  const normalized = rows.map((row) => {
+    const status: BlueprintReconciliationStatus = VALID_BLUEPRINT_STATUSES.has(row.status)
+      ? row.status
+      : 'unverified'
+    return {
+      metric: cleanText(row.metric, 'Unnamed Metric'),
+      blueprintTruthValue: cleanText(row.blueprintTruthValue, 'N/A'),
+      compiledModelValue: cleanText(row.compiledModelValue, 'N/A'),
+      delta: cleanText(row.delta, '0'),
+      status,
+      sourceRef: cleanText(row.sourceRef, 'Turn-0 Blueprint'),
+    }
+  })
   normalized.sort(
     (a, b) =>
       compareCodePoint(a.metric, b.metric) ||
       compareCodePoint(a.sourceRef, b.sourceRef) ||
-      compareCodePoint(a.status, b.status),
+      compareCodePoint(a.status, b.status) ||
+      compareCodePoint(a.blueprintTruthValue, b.blueprintTruthValue) ||
+      compareCodePoint(a.compiledModelValue, b.compiledModelValue) ||
+      compareCodePoint(a.delta, b.delta),
   )
   return normalized
 }
@@ -297,20 +324,29 @@ function normalizeDatumResolutions(
   rows: readonly DatumResolutionRow[] | undefined,
 ): DatumResolutionRow[] {
   if (!rows || rows.length === 0) return []
-  const normalized = rows.map((row) => ({
-    levelId: cleanText(row.levelId, 'unknown-level'),
-    floorTag: cleanText(row.floorTag, cleanText(row.levelId, 'LVL')),
-    baseElevationM: roundMeters(row.baseElevationM),
-    plateHeightM: roundMeters(row.plateHeightM),
-    floorToFloorM: roundMeters(row.floorToFloorM),
-    subDatumNotes: cleanText(row.subDatumNotes, 'Standard level datum'),
-    source: row.source,
-  }))
+  const normalized = rows.map((row) => {
+    const source: DatumResolutionSource = VALID_DATUM_SOURCES.has(row.source)
+      ? row.source
+      : 'assumed'
+    return {
+      levelId: cleanText(row.levelId, 'unknown-level'),
+      floorTag: cleanText(row.floorTag, cleanText(row.levelId, 'LVL')),
+      baseElevationM: roundMeters(row.baseElevationM),
+      plateHeightM: roundMeters(row.plateHeightM),
+      floorToFloorM: roundMeters(row.floorToFloorM),
+      subDatumNotes: cleanText(row.subDatumNotes, 'Standard level datum'),
+      source,
+    }
+  })
   normalized.sort(
     (a, b) =>
       a.baseElevationM - b.baseElevationM ||
       compareCodePoint(a.levelId, b.levelId) ||
-      compareCodePoint(a.floorTag, b.floorTag),
+      compareCodePoint(a.floorTag, b.floorTag) ||
+      a.plateHeightM - b.plateHeightM ||
+      a.floorToFloorM - b.floorToFloorM ||
+      compareCodePoint(a.source, b.source) ||
+      compareCodePoint(a.subDatumNotes, b.subDatumNotes),
   )
   return normalized
 }
@@ -345,7 +381,13 @@ function normalizeLayerLocks(
     (a, b) =>
       (a.active === b.active ? 0 : a.active ? -1 : 1) ||
       compareCodePoint(a.scopeKey, b.scopeKey) ||
-      compareCodePoint(a.lockId, b.lockId),
+      compareCodePoint(a.lockId, b.lockId) ||
+      compareCodePoint(a.lockedAtPhase, b.lockedAtPhase) ||
+      compareCodePoint(a.contentHash, b.contentHash) ||
+      a.lockedNodeCount - b.lockedNodeCount ||
+      compareCodePoint(a.lockedBy, b.lockedBy) ||
+      compareCodePoint(a.unlockedAt ?? '', b.unlockedAt ?? '') ||
+      compareCodePoint(a.reason ?? '', b.reason ?? ''),
   )
   return normalized
 }
@@ -354,18 +396,34 @@ function normalizeTradeAudits(
   audits: readonly TradeAuditInput[] | undefined,
 ): TradeAuditSummaryRow[] {
   const byTrade = new Map<ConversionTradeId, TradeAuditSummaryRow>()
-  if (audits) {
+  if (audits && audits.length > 0) {
+    const validRows: TradeAuditSummaryRow[] = []
     for (const entry of audits) {
       if (!CONVERSION_TRADE_IDS.includes(entry.trade)) continue
-      byTrade.set(entry.trade, {
+      const status: TradeAuditStatus = Object.hasOwn(TRADE_AUDIT_STATUS_RANK, entry.status)
+        ? entry.status
+        : 'not-evaluated'
+      validRows.push({
         trade: entry.trade,
-        status: entry.status,
+        status,
         defectCodes: dedupeAndSortStrings(entry.defectCodes),
         notes: cleanText(
           entry.notes,
-          entry.status === 'pass' ? 'All checks passed' : 'Evaluated during build compilation',
+          status === 'pass' ? 'All checks passed' : 'Evaluated during build compilation',
         ),
       })
+    }
+    validRows.sort(
+      (a, b) =>
+        compareCodePoint(a.trade, b.trade) ||
+        TRADE_AUDIT_STATUS_RANK[a.status] - TRADE_AUDIT_STATUS_RANK[b.status] ||
+        compareCodePoint(a.defectCodes.join('\u0000'), b.defectCodes.join('\u0000')) ||
+        compareCodePoint(a.notes, b.notes),
+    )
+    for (const row of validRows) {
+      if (!byTrade.has(row.trade)) {
+        byTrade.set(row.trade, row)
+      }
     }
   }
   return CONVERSION_TRADE_IDS.map(
@@ -403,15 +461,20 @@ function normalizeModelingDecisions(
   decisions: readonly ModelingDecisionInput[] | undefined,
 ): ModelingDecisionEntry[] {
   if (!decisions || decisions.length === 0) return []
-  const staged = decisions.map((d) => ({
-    explicitId: cleanText(d.id),
-    category: cleanText(d.category, 'general'),
-    summary: cleanText(d.summary, 'Unspecified modeling decision'),
-    rationale: cleanText(d.rationale, 'Derived from architectural conventions'),
-    confidence: d.confidence,
-    sourceRef: cleanText(d.sourceRef, 'Model Compilation'),
-    affectedRefs: dedupeAndSortStrings(d.affectedRefs),
-  }))
+  const staged = decisions.map((d) => {
+    const confidence: DecisionConfidence = VALID_DECISION_CONFIDENCE.has(d.confidence)
+      ? d.confidence
+      : 'unresolved'
+    return {
+      explicitId: cleanText(d.id),
+      category: cleanText(d.category, 'general'),
+      summary: cleanText(d.summary, 'Unspecified modeling decision'),
+      rationale: cleanText(d.rationale, 'Derived from architectural conventions'),
+      confidence,
+      sourceRef: cleanText(d.sourceRef, 'Model Compilation'),
+      affectedRefs: dedupeAndSortStrings(d.affectedRefs),
+    }
+  })
 
   staged.sort(
     (a, b) =>
@@ -421,7 +484,8 @@ function normalizeModelingDecisions(
       compareCodePoint(a.summary, b.summary) ||
       compareCodePoint(a.rationale, b.rationale) ||
       compareCodePoint(a.confidence, b.confidence) ||
-      compareCodePoint(a.sourceRef, b.sourceRef),
+      compareCodePoint(a.sourceRef, b.sourceRef) ||
+      compareCodePoint(a.affectedRefs.join('\u0000'), b.affectedRefs.join('\u0000')),
   )
 
   const usedIds = new Set<string>()
@@ -456,7 +520,10 @@ function normalizeModelingDecisions(
       compareCodePoint(a.id, b.id) ||
       compareCodePoint(a.category, b.category) ||
       compareCodePoint(a.summary, b.summary) ||
-      compareCodePoint(a.sourceRef, b.sourceRef),
+      compareCodePoint(a.rationale, b.rationale) ||
+      compareCodePoint(a.confidence, b.confidence) ||
+      compareCodePoint(a.sourceRef, b.sourceRef) ||
+      compareCodePoint(a.affectedRefs.join('\u0000'), b.affectedRefs.join('\u0000')),
   )
 }
 
@@ -493,7 +560,10 @@ function buildUnresolvedAmbiguities(params: {
 
   if (params.explicit) {
     const normalizedExplicit: StagedAmbiguity[] = params.explicit.map((item) => {
-      const category: UnresolvedAmbiguityCategory = item.category ?? 'general'
+      const category: UnresolvedAmbiguityCategory =
+        item.category !== undefined && Object.hasOwn(AMBIGUITY_CATEGORY_ORDER, item.category)
+          ? item.category
+          : 'general'
       const desc = cleanText(item.description, 'Unspecified ambiguity')
       const sourceKey = cleanText(item.sourceKey, `${category}:${desc}`)
       return {
@@ -736,8 +806,17 @@ export function serializeConversionReportJson(report: ConversionReport): string 
   return `${JSON.stringify(normalized, null, 2)}\n`
 }
 
+function cleanInlineMd(text: string): string {
+  return text.replace(/`/g, "'").replace(/\r?\n/g, ' ').trim()
+}
+
 function escapeMdCell(text: string): string {
-  return text.replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ').trim()
+  return text
+    .replace(/\\/g, '\\\\')
+    .replace(/`/g, "'")
+    .replace(/\|/g, '\\|')
+    .replace(/\r?\n/g, ' ')
+    .trim()
 }
 
 /**
@@ -747,12 +826,12 @@ export function formatConversionReportMarkdown(report: ConversionReport): string
   const lines: string[] = []
   const c = report.summaryCounts
 
-  lines.push(`# Conversion & Modeling Decisions Report — ${report.projectName}`)
+  lines.push(`# Conversion & Modeling Decisions Report — ${cleanInlineMd(report.projectName)}`)
   lines.push('')
   lines.push(`- **Schema:** \`${report.schemaVersion}\``)
-  lines.push(`- **House Slug:** \`${report.houseSlug}\``)
-  lines.push(`- **Project Number:** \`${report.projectNumber}\``)
-  lines.push(`- **Generated At:** \`${report.generatedAt}\``)
+  lines.push(`- **House Slug:** \`${cleanInlineMd(report.houseSlug)}\``)
+  lines.push(`- **Project Number:** \`${cleanInlineMd(report.projectNumber)}\``)
+  lines.push(`- **Generated At:** \`${cleanInlineMd(report.generatedAt)}\``)
   lines.push(
     `- **Summary:** ${c.blueprintMatchedCount}/${c.blueprintMetricsTotal} blueprint metrics reconciled | ` +
       `${c.datumCount} datums (${c.assumedDatumCount} assumed) | ` +
@@ -849,10 +928,10 @@ export function formatConversionReportMarkdown(report: ConversionReport): string
   lines.push(`- **Total SKU Instances:** ${sp.totalSkuInstances}`)
   lines.push(`- **Resolved STEP Instances:** ${sp.resolvedStepInstances}`)
   lines.push(`- **Unique STEP Part Files:** ${sp.uniqueStepParts}`)
-  lines.push(`- **Assembly Manifest SHA-256:** \`${sp.manifestSha256 ?? 'N/A'}\``)
+  lines.push(`- **Assembly Manifest SHA-256:** \`${cleanInlineMd(sp.manifestSha256 ?? 'N/A')}\``)
   lines.push(
     `- **Missing STEP SKUs (${sp.missingStepSkus.length}):** ${
-      sp.missingStepSkus.length > 0 ? sp.missingStepSkus.map((s) => `\`${s}\``).join(', ') : 'None'
+      sp.missingStepSkus.length > 0 ? sp.missingStepSkus.map((s) => `\`${cleanInlineMd(s)}\``).join(', ') : 'None'
     }`,
   )
   lines.push('')

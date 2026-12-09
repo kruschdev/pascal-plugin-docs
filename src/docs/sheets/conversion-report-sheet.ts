@@ -59,12 +59,13 @@ function buildProportionalColumns(
 }> {
   if (specs.length === 0) return []
   const ratioSum = specs.reduce((acc, s) => acc + s.ratio, 0) || 1
+  const minColW = Math.min(4, totalWidthMm / specs.length)
   let consumed = 0
   return specs.map((spec, idx) => {
     const isLast = idx === specs.length - 1
     const widthMm = isLast
-      ? Math.max(4, totalWidthMm - consumed)
-      : Math.max(4, (totalWidthMm * spec.ratio) / ratioSum)
+      ? Math.max(0, totalWidthMm - consumed)
+      : Math.min(Math.max(0, totalWidthMm - consumed), Math.max(minColW, (totalWidthMm * spec.ratio) / ratioSum))
     consumed += widthMm
     return {
       label: spec.label,
@@ -125,7 +126,7 @@ function drawColumnStack(params: {
         : Math.max(minTableH, (freePool * spec.weight) / Math.max(0.01, remainingWeight))
     const maxHeightMm = Math.min(hardMaxH, targetH)
 
-    if (curY + minTableH > endY + 0.5) break
+    if (curY + minTableH > endY + 1e-4) break
 
     const drawnH = drawArchitecturalTable({
       primitives,
