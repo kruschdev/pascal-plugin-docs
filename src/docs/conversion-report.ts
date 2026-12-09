@@ -277,7 +277,8 @@ const VALID_DECISION_CONFIDENCE = new Set<DecisionConfidence>([
 function normalizeInputFingerprints(
   raw: Readonly<Record<string, string>> | undefined,
 ): Readonly<Record<string, string>> {
-  if (!raw) return {}
+  const out = Object.create(null) as Record<string, string>
+  if (!raw) return out
   const entries: Array<[string, string]> = []
   for (const key of Object.keys(raw)) {
     const val = raw[key]
@@ -288,7 +289,17 @@ function normalizeInputFingerprints(
     }
   }
   entries.sort((a, b) => compareCodePoint(a[0], b[0]) || compareCodePoint(a[1], b[1]))
-  return Object.fromEntries(entries)
+  for (const [k, v] of entries) {
+    if (!Object.hasOwn(out, k)) {
+      Object.defineProperty(out, k, {
+        value: v,
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      })
+    }
+  }
+  return out
 }
 
 function normalizeBlueprintReconciliation(
@@ -488,22 +499,26 @@ function normalizeModelingDecisions(
       compareCodePoint(a.affectedRefs.join('\u0000'), b.affectedRefs.join('\u0000')),
   )
 
-  const usedIds = new Set<string>()
+  const reservedExplicitIds = new Set<string>()
   for (const item of staged) {
-    if (item.explicitId.length > 0) usedIds.add(item.explicitId)
+    if (item.explicitId.length > 0) reservedExplicitIds.add(item.explicitId)
   }
 
+  const claimedIds = new Set<string>()
   let nextCounter = 1
   const assigned = staged.map((item) => {
     let assignedId = item.explicitId
-    if (assignedId.length === 0) {
-      while (usedIds.has(formatSequentialId('DEC', nextCounter))) {
+    if (assignedId.length === 0 || claimedIds.has(assignedId)) {
+      while (
+        reservedExplicitIds.has(formatSequentialId('DEC', nextCounter)) ||
+        claimedIds.has(formatSequentialId('DEC', nextCounter))
+      ) {
         nextCounter++
       }
       assignedId = formatSequentialId('DEC', nextCounter)
-      usedIds.add(assignedId)
       nextCounter++
     }
+    claimedIds.add(assignedId)
     return {
       id: assignedId,
       category: item.category,
@@ -674,22 +689,26 @@ function buildUnresolvedAmbiguities(params: {
       compareCodePoint(a.recommendedAction, b.recommendedAction),
   )
 
-  const usedIds = new Set<string>()
+  const reservedExplicitIds = new Set<string>()
   for (const item of staged) {
-    if (item.explicitId.length > 0) usedIds.add(item.explicitId)
+    if (item.explicitId.length > 0) reservedExplicitIds.add(item.explicitId)
   }
 
+  const claimedIds = new Set<string>()
   let nextCounter = 1
   const resolved = staged.map((item) => {
     let assignedId = item.explicitId
-    if (assignedId.length === 0) {
-      while (usedIds.has(formatSequentialId('AMB', nextCounter))) {
+    if (assignedId.length === 0 || claimedIds.has(assignedId)) {
+      while (
+        reservedExplicitIds.has(formatSequentialId('AMB', nextCounter)) ||
+        claimedIds.has(formatSequentialId('AMB', nextCounter))
+      ) {
         nextCounter++
       }
       assignedId = formatSequentialId('AMB', nextCounter)
-      usedIds.add(assignedId)
       nextCounter++
     }
+    claimedIds.add(assignedId)
     return {
       id: assignedId,
       category: item.category,
@@ -782,11 +801,8 @@ export function buildConversionReport(input: ConversionReportInput): ConversionR
   return compileConversionReportInternal(input, true)
 }
 
-/**
- * Serialize a `ConversionReport` to canonical formatted JSON (`\n`-terminated, deterministic key order).
- */
-export function serializeConversionReportJson(report: ConversionReport): string {
-  const normalized = compileConversionReportInternal(
+export function normalizeCompiledConversionReport(report: ConversionReport): ConversionReport {
+  return compileConversionReportInternal(
     {
       houseSlug: report.houseSlug,
       projectName: report.projectName,
@@ -803,6 +819,13 @@ export function serializeConversionReportJson(report: ConversionReport): string 
     },
     false,
   )
+}
+
+/**
+ * Serialize a `ConversionReport` to canonical formatted JSON (`\n`-terminated, deterministic key order).
+ */
+export function serializeConversionReportJson(report: ConversionReport): string {
+  const normalized = normalizeCompiledConversionReport(report)
   return `${JSON.stringify(normalized, null, 2)}\n`
 }
 
@@ -822,7 +845,8 @@ function escapeMdCell(text: string): string {
 /**
  * Format a `ConversionReport` into a deterministic Markdown deliverable.
  */
-export function formatConversionReportMarkdown(report: ConversionReport): string {
+export function formatConversionReportMarkdown(rawReport: ConversionReport): string {
+  const report = normalizeCompiledConversionReport(rawReport)
   const lines: string[] = []
   const c = report.summaryCounts
 

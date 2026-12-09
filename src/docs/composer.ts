@@ -15,6 +15,7 @@ import { buildDocumentSchedules } from './schedules'
 import {
   buildConversionReport,
   CONVERSION_REPORT_SCHEMA_VERSION,
+  normalizeCompiledConversionReport,
   type ConversionReport,
   type ConversionReportInput,
 } from './conversion-report'
@@ -71,42 +72,88 @@ type MemoEntry = {
 const COMPILE_MEMO = new WeakMap<Readonly<Record<string, SceneNodeLike>>, Map<string, MemoEntry>>()
 const MAX_OVERRIDES_PER_SCENE = 16
 
-function stableSerialize(val: unknown, seen: WeakSet<object> = new WeakSet()): string {
-  if (typeof val === 'bigint') return `${val}n`
-  if (typeof val === 'number' && !Number.isFinite(val)) return String(val)
-  if (typeof val === 'symbol' || typeof val === 'function') return String(val)
-  if (val === null || typeof val !== 'object') return JSON.stringify(val)
-  if (seen.has(val)) return '"[Circular]"'
-  seen.add(val)
+function compareCodePointKey(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
+function stableSerialize(
+  val: unknown,
+  inStack: Map<object, number> = new Map(),
+  state: { hasOpaque: boolean; nextId: number; dagMemo: Map<object, string> } = {
+    hasOpaque: false,
+    nextId: 0,
+    dagMemo: new Map(),
+  },
+): string {
+  if (typeof val === 'bigint') return `bigint:${val}`
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) return `num:${val}`
+    return Object.is(val, -0) ? 'num:-0' : `json:${JSON.stringify(val)}`
+  }
+  if (typeof val === 'symbol' || typeof val === 'function') {
+    state.hasOpaque = true
+    return `opaque:${typeof val}`
+  }
+  if (val === null || typeof val !== 'object') return `json:${JSON.stringify(val)}`
+  const activeId = inStack.get(val)
+  if (activeId !== undefined) return `circ:${activeId}`
+  const cachedDag = state.dagMemo.get(val)
+  if (cachedDag !== undefined) return cachedDag
+  const myId = state.nextId++
+  inStack.set(val, myId)
+  let hadCycle = false
   try {
-    if (Array.isArray(val)) return `[${val.map((item) => stableSerialize(item, seen)).join(',')}]`
-    return `{${Object.entries(val as Record<string, unknown>)
-      .filter(([, v]) => v !== undefined)
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([k, v]) => `${JSON.stringify(k)}:${stableSerialize(v, seen)}`)
-      .join(',')}}`
+    let out: string
+    if (Array.isArray(val)) {
+      out = `[${val.map((item) => stableSerialize(item, inStack, state)).join(',')}]`
+    } else {
+      const rec = val as Record<string, unknown>
+      const keys = Object.keys(rec)
+        .filter((k) => rec[k] !== undefined)
+        .sort(compareCodePointKey)
+      out = `{${keys
+        .map((k) => `${JSON.stringify(k)}:${stableSerialize(rec[k], inStack, state)}`)
+        .join(',')}}`
+    }
+    hadCycle = out.includes('circ:')
+    if (!hadCycle) {
+      state.dagMemo.set(val, out)
+    }
+    return out
   } finally {
-    seen.delete(val)
+    inStack.delete(val)
   }
 }
 
-function serializeConfigOverrides(overrides?: CompileDocumentSetOverrides): string {
+function serializeConfigOverrides(overrides?: CompileDocumentSetOverrides): string | null {
   if (!overrides) return '__default__'
-  const entries = Object.entries(overrides)
-    .filter(([, v]) => v !== undefined)
-    .sort(([a], [b]) => a.localeCompare(b))
-  if (entries.length === 0) return '__default__'
-  return stableSerialize(Object.fromEntries(entries))
+  const rec = overrides as Record<string, unknown>
+  const keys = Object.keys(rec)
+    .filter((k) => rec[k] !== undefined)
+    .sort(compareCodePointKey)
+  if (keys.length === 0) return '__default__'
+  const cleanObj = Object.create(null) as Record<string, unknown>
+  for (const k of keys) {
+    Object.defineProperty(cleanObj, k, {
+      value: rec[k],
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    })
+  }
+  const state = { hasOpaque: false, nextId: 0, dagMemo: new Map<object, string>() }
+  const serialized = stableSerialize(cleanObj, new Map(), state)
+  return state.hasOpaque ? null : serialized
 }
 
 export function compileDocumentSet(
   nodes: Readonly<Record<string, SceneNodeLike>>,
   configOverrides?: CompileDocumentSetOverrides,
 ): CompiledDocumentSet {
-  const canMemo = nodes !== null && typeof nodes === 'object'
   const cacheKey = serializeConfigOverrides(configOverrides)
+  const canMemo = nodes !== null && typeof nodes === 'object' && cacheKey !== null
   let nodeKeys: string[] = []
-  if (canMemo) {
+  if (canMemo && cacheKey !== null) {
     nodeKeys = Object.keys(nodes)
     const bucket = COMPILE_MEMO.get(nodes)
     const hit = bucket?.get(cacheKey)
@@ -126,12 +173,13 @@ export function compileDocumentSet(
 
   // Pass 1: Build all non-cover sheets first so exact sheetCount & scaleLabels populate G0.01
   const DRAFT_SHEET_COUNT_SENTINEL = 999_999
+  const baseIndexPos = flags.cover ? 2 : 1
   const draftNonCover: SheetDocument[] = []
 
   if (configOverrides?.conversionReport !== undefined) {
     const reportInput = configOverrides.conversionReport
     const resolvedReport: ConversionReport = isCompiledConversionReport(reportInput)
-      ? reportInput
+      ? normalizeCompiledConversionReport(reportInput)
       : buildConversionReport({
           ...reportInput,
           projectName: reportInput.projectName?.trim()
@@ -145,7 +193,7 @@ export function compileDocumentSet(
       buildConversionReportSheet({
         report: resolvedReport,
         config: model.config,
-        sheetIndexPos: 2 + draftNonCover.length,
+        sheetIndexPos: baseIndexPos + draftNonCover.length,
         sheetCount: DRAFT_SHEET_COUNT_SENTINEL,
       }),
     )
@@ -172,7 +220,7 @@ export function compileDocumentSet(
     draftNonCover.push(
       buildSitePlanSheet({
         model,
-        sheetIndexPos: 2 + draftNonCover.length,
+        sheetIndexPos: baseIndexPos + draftNonCover.length,
         sheetCount: DRAFT_SHEET_COUNT_SENTINEL,
       }),
     )
@@ -187,7 +235,7 @@ export function compileDocumentSet(
           model,
           level: lvl,
           sheetId,
-          sheetIndexPos: 2 + draftNonCover.length,
+          sheetIndexPos: baseIndexPos + draftNonCover.length,
           sheetCount: DRAFT_SHEET_COUNT_SENTINEL,
         }),
       )
@@ -208,7 +256,7 @@ export function compileDocumentSet(
           model,
           level: lvl,
           sheetId,
-          sheetIndexPos: 2 + draftNonCover.length,
+          sheetIndexPos: baseIndexPos + draftNonCover.length,
           sheetCount: DRAFT_SHEET_COUNT_SENTINEL,
         }),
       )
@@ -230,7 +278,7 @@ export function compileDocumentSet(
       buildRoofPlanSheet({
         model,
         sheetId: roofSheetId,
-        sheetIndexPos: 2 + draftNonCover.length,
+        sheetIndexPos: baseIndexPos + draftNonCover.length,
         sheetCount: DRAFT_SHEET_COUNT_SENTINEL,
       }),
     )
@@ -239,7 +287,7 @@ export function compileDocumentSet(
   if (flags.elevations) {
     const elevs = buildElevationSheets({
       model,
-      startIndexPos: 2 + draftNonCover.length,
+      startIndexPos: baseIndexPos + draftNonCover.length,
       sheetCount: DRAFT_SHEET_COUNT_SENTINEL,
     })
     draftNonCover.push(...elevs)
@@ -249,7 +297,7 @@ export function compileDocumentSet(
     draftNonCover.push(
       ...buildSectionSheets({
         model,
-        startIndexPos: 2 + draftNonCover.length,
+        startIndexPos: baseIndexPos + draftNonCover.length,
         sheetCount: DRAFT_SHEET_COUNT_SENTINEL,
       }),
     )
@@ -260,7 +308,7 @@ export function compileDocumentSet(
       buildSchedulesSheet({
         model,
         schedules,
-        sheetIndexPos: 2 + draftNonCover.length,
+        sheetIndexPos: baseIndexPos + draftNonCover.length,
         sheetCount: DRAFT_SHEET_COUNT_SENTINEL,
       }),
     )
@@ -281,7 +329,7 @@ export function compileDocumentSet(
           model,
           level: lvl,
           sheetId,
-          sheetIndexPos: 2 + draftNonCover.length,
+          sheetIndexPos: baseIndexPos + draftNonCover.length,
           sheetCount: DRAFT_SHEET_COUNT_SENTINEL,
         }),
       )
@@ -292,7 +340,7 @@ export function compileDocumentSet(
           model,
           level: model.levels[0],
           sheetId: `A9.${String(nextA9Seq++).padStart(2, '0')}`,
-          sheetIndexPos: 2 + draftNonCover.length,
+          sheetIndexPos: baseIndexPos + draftNonCover.length,
           sheetCount: DRAFT_SHEET_COUNT_SENTINEL,
         }),
       )
@@ -307,7 +355,7 @@ export function compileDocumentSet(
         model,
         level: primaryLevel,
         sheetId: masonrySheetId,
-        sheetIndexPos: 2 + draftNonCover.length,
+        sheetIndexPos: baseIndexPos + draftNonCover.length,
         sheetCount: DRAFT_SHEET_COUNT_SENTINEL,
       }),
     )
@@ -318,7 +366,7 @@ export function compileDocumentSet(
     draftNonCover.push(
       ...buildInteriorElevationSheets({
         model,
-        startIndexPos: 2 + draftNonCover.length,
+        startIndexPos: baseIndexPos + draftNonCover.length,
         sheetCount: DRAFT_SHEET_COUNT_SENTINEL,
         includeEmptyWetRooms: explicitInteriorElevOverride,
       }),
@@ -339,7 +387,7 @@ export function compileDocumentSet(
         model,
         level: groundLevelForFdn,
         sheetId: 'S1.00',
-        sheetIndexPos: 2 + draftNonCover.length,
+        sheetIndexPos: baseIndexPos + draftNonCover.length,
         sheetCount: DRAFT_SHEET_COUNT_SENTINEL,
       }),
     )
@@ -349,7 +397,7 @@ export function compileDocumentSet(
     draftNonCover.push(
       ...buildStructuralSheets({
         model,
-        startIndexPos: 2 + draftNonCover.length,
+        startIndexPos: baseIndexPos + draftNonCover.length,
         sheetCount: DRAFT_SHEET_COUNT_SENTINEL,
       }),
     )
@@ -359,7 +407,7 @@ export function compileDocumentSet(
     draftNonCover.push(
       ...buildMechanicalSheets({
         model,
-        startIndexPos: 2 + draftNonCover.length,
+        startIndexPos: baseIndexPos + draftNonCover.length,
         sheetCount: DRAFT_SHEET_COUNT_SENTINEL,
       }),
     )
@@ -369,7 +417,7 @@ export function compileDocumentSet(
     draftNonCover.push(
       ...buildPlumbingSheets({
         model,
-        startIndexPos: 2 + draftNonCover.length,
+        startIndexPos: baseIndexPos + draftNonCover.length,
         sheetCount: DRAFT_SHEET_COUNT_SENTINEL,
       }),
     )
@@ -379,7 +427,7 @@ export function compileDocumentSet(
     draftNonCover.push(
       ...buildElectricalSheets({
         model,
-        startIndexPos: 2 + draftNonCover.length,
+        startIndexPos: baseIndexPos + draftNonCover.length,
         sheetCount: DRAFT_SHEET_COUNT_SENTINEL,
       }),
     )
@@ -449,7 +497,7 @@ export function compileDocumentSet(
     sheetIndex,
   }
 
-  if (canMemo) {
+  if (canMemo && cacheKey !== null) {
     let bucket = COMPILE_MEMO.get(nodes)
     if (!bucket) {
       bucket = new Map<string, MemoEntry>()

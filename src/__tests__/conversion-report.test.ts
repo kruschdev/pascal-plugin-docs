@@ -450,5 +450,37 @@ describe('Pattern 5B — Conversion & Modeling Decisions Report (INV-PLAMO-06)',
     const md = formatConversionReportMarkdown(r1)
     expect(md).not.toContain('harbor`slug')
     expect(md).toContain("harbor'slug")
+
+    // Round 3 /audit-fix regressions:
+    // 1. Duplicate explicit decision IDs ('DEC-001' x2) are disambiguated so neither unresolved decision is dropped
+    const dupDecReport = buildConversionReport({
+      houseSlug: 'harbor-dup-dec',
+      modelingDecisions: [
+        { id: 'DEC-001', category: 'roof', summary: 'Pitch A', rationale: 'R1', confidence: 'unresolved', sourceRef: 'S1' },
+        { id: 'DEC-001', category: 'roof', summary: 'Pitch B', rationale: 'R2', confidence: 'unresolved', sourceRef: 'S2' },
+      ],
+    })
+    expect(new Set(dupDecReport.modelingDecisions.map((d) => d.id)).size).toBe(2)
+    expect(dupDecReport.unresolvedAmbiguities.filter((a) => a.category === 'modeling-decision')).toHaveLength(2)
+
+    // 2. Astral Unicode in contentHash never produces lone UTF-16 surrogates in Sheet G0.02 shortHash
+    const emojiLockReport = buildConversionReport({
+      houseSlug: 'harbor-emoji-hash',
+      layerLocks: [
+        {
+          lockId: 'lk-1',
+          scopeKey: 'trade:shell',
+          contentHash: 'hash_🔒🔒🔒🔒🔒🔒🔒🔒🔒🔒',
+          lockedNodeCount: 3,
+          lockedAtPhase: 'SHELL',
+          lockedBy: 'user',
+          active: true,
+        },
+      ],
+    })
+    const emojiSheet = buildConversionReportSheet({ report: emojiLockReport })
+    const sheetJson = JSON.stringify(emojiSheet)
+    // Lone surrogates serialize as \ud800..\udfff escape sequences in JSON.stringify
+    expect(/\\ud[89ab][0-9a-f]{2}|\\ud[c-f][0-9a-f]{2}/i.test(sheetJson)).toBe(false)
   })
 })

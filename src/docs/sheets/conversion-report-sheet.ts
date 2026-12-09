@@ -58,14 +58,17 @@ function buildProportionalColumns(
   readonly align?: 'left' | 'center' | 'right'
 }> {
   if (specs.length === 0) return []
-  const ratioSum = specs.reduce((acc, s) => acc + s.ratio, 0) || 1
-  const minColW = Math.min(4, totalWidthMm / specs.length)
+  const safeTotalW = Number.isFinite(totalWidthMm) ? Math.max(0, totalWidthMm) : 0
+  const safeRatios = specs.map((s) => (Number.isFinite(s.ratio) && s.ratio > 0 ? s.ratio : 0))
+  const ratioSum = safeRatios.reduce((acc, r) => acc + r, 0) || 1
+  const minColW = Math.min(4, safeTotalW / specs.length)
   let consumed = 0
   return specs.map((spec, idx) => {
+    const ratio = safeRatios[idx]!
     const isLast = idx === specs.length - 1
     const widthMm = isLast
-      ? Math.max(0, totalWidthMm - consumed)
-      : Math.min(Math.max(0, totalWidthMm - consumed), Math.max(minColW, (totalWidthMm * spec.ratio) / ratioSum))
+      ? Math.max(0, safeTotalW - consumed)
+      : Math.min(Math.max(0, safeTotalW - consumed), Math.max(minColW, (safeTotalW * ratio) / ratioSum))
     consumed += widthMm
     return {
       label: spec.label,
@@ -85,7 +88,8 @@ function formatSignedElevation(meters: number, unitSystem: UnitSystem): string {
 
 function shortHash(hash: string | null): string {
   if (!hash) return 'N/A'
-  return hash.length > 14 ? `${hash.slice(0, 12)}..` : hash
+  const cps = Array.from(hash)
+  return cps.length > 14 ? `${cps.slice(0, 12).join('')}..` : hash
 }
 
 function drawColumnStack(params: {
